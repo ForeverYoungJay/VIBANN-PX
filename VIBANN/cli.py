@@ -89,17 +89,19 @@ def _predict_command(args: argparse.Namespace) -> int:
         distribution = ensemble_predict(
             models, inputs, artifacts.task_means["hardness"], artifacts.task_scales["hardness"],
             alpha=config.uncertainty.alpha,
+            expand_cqr_with_epistemic=config.uncertainty.expand_cqr_with_epistemic,
         )
     else:
         distribution = mc_predict(
             models[0], inputs, artifacts.task_means["hardness"], artifacts.task_scales["hardness"],
             config.uncertainty.evaluation_passes, config.design.seed, alpha=config.uncertainty.alpha,
+            expand_cqr_with_epistemic=config.uncertainty.expand_cqr_with_epistemic,
         )
     table = pd.DataFrame({
         "Load_used": inputs["load_raw"].reshape(-1),
         "predicted_HV": distribution.mean,
-        "total_sigma_HV": distribution.standard_deviation,
     })
+    table[f"{distribution.uncertainty_kind}_sigma_HV"] = distribution.standard_deviation
     if distribution.aleatoric_variance is not None:
         table["aleatoric_sigma_HV"] = np.sqrt(distribution.aleatoric_variance)
     if distribution.epistemic_variance is not None:
@@ -181,12 +183,16 @@ def _inverse_design_command(args: argparse.Namespace) -> int:
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     candidates.table.to_csv(args.output, index=False)
-    if args.refined_output is not None and candidates.latent_vectors.size:
+    refinement_mask = candidates.table["feasible"].to_numpy(dtype=bool)
+    refinement_initial = candidates.latent_vectors[refinement_mask]
+    if args.refined_output is not None and not refinement_initial.size:
+        raise ValueError("No feasible sampled candidate is available for gradient refinement.")
+    if args.refined_output is not None and refinement_initial.size:
         refined_latent = refine_latents(
             models,
             space,
             data,
-            candidates.latent_vectors,
+            refinement_initial,
             config.design.gradient_steps,
             config.design.gradient_learning_rate,
             lcb_multiplier=calibration.normalized_residual_quantile,
@@ -194,6 +200,8 @@ def _inverse_design_command(args: argparse.Namespace) -> int:
             design=config.design,
             multitask_calibration=multitask_calibration,
             hardness_alpha=config.uncertainty.alpha,
+            hardness_calibration=calibration,
+            expand_cqr_with_epistemic=config.uncertainty.expand_cqr_with_epistemic,
         )
         refined_composition = space.decoder.predict(refined_latent, verbose=0)
         refined, _ = evaluate_compositions(
@@ -304,6 +312,7 @@ def main(argv: list[str] | None = None) -> int:
         upper_quantile=(
             None if distribution.upper_quantile is None else distribution.upper_quantile[observed]
         ),
+        uncertainty_kind=distribution.uncertainty_kind,
     )
     report = evaluate_distribution(data.test.hardness[observed], observed_distribution, calibration)
     report.save(output / "test_metrics.json")
@@ -315,6 +324,21 @@ def main(argv: list[str] | None = None) -> int:
         ),
         "hardness_calibration_status": calibration.status,
         "hardness_calibration_n": calibration.sample_count,
+        "hardness_point_estimator": (
+            "conditional_median_q50"
+            if config.model.hardness_uncertainty_mode == "cqr"
+            else "conditional_mean"
+        ),
+        "hardness_primary_point_metric": (
+            "mae" if config.model.hardness_uncertainty_mode == "cqr" else "rmse"
+        ),
+        "uncertainty_kind": distribution.uncertainty_kind,
+        "cqr_ensemble_aggregation": (
+            "vincentized_quantiles_plus_epistemic_expansion"
+            if config.model.hardness_uncertainty_mode == "cqr"
+            and config.uncertainty.expand_cqr_with_epistemic
+            else "not_applicable_or_plain_vincentization"
+        ),
     }, indent=2), encoding="utf-8")
     prediction_table(
         data.test.hardness[observed], observed_distribution, calibration, data.test.row_index[observed]

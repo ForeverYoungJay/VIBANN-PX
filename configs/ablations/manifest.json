@@ -13,6 +13,10 @@
     "gaussian_nll_instead_of_cqr": {
       "model": {"hardness_uncertainty_mode": "gaussian_nll"}
     },
+    "gaussian_nll_global_conformal": {
+      "model": {"hardness_uncertainty_mode": "gaussian_nll"},
+      "uncertainty": {"mondrian_bins": 1}
+    },
     "no_physical_edge_bias": {
       "model": {"use_physical_edge_bias": false}
     },

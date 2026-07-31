@@ -27,6 +27,7 @@ class PredictiveDistribution:
     epistemic_variance: np.ndarray | None = None
     lower_quantile: np.ndarray | None = None
     upper_quantile: np.ndarray | None = None
+    uncertainty_kind: str = "total"
 
 
 @dataclass(frozen=True)
@@ -56,7 +57,12 @@ class UncertaintyCalibration:
                 raise ValueError("CQR calibration requires lower and upper quantile predictions.")
             correction = self._correction(distribution.mean)
             return distribution.lower_quantile - correction, distribution.upper_quantile + correction
-        radius = self.normalized_residual_quantile * distribution.standard_deviation
+        multiplier = (
+            self._correction(distribution.mean)
+            if self.mondrian_edges and self.mondrian_corrections
+            else self.normalized_residual_quantile
+        )
+        radius = multiplier * distribution.standard_deviation
         return distribution.mean - radius, distribution.mean + radius
 
     def lower_bound(self, distribution: PredictiveDistribution) -> np.ndarray:
@@ -64,7 +70,35 @@ class UncertaintyCalibration:
             return np.full_like(distribution.mean, np.nan, dtype=np.float32)
         if self.method == "cqr":
             return self.interval(distribution)[0]
-        return distribution.mean - self.normalized_residual_quantile * distribution.standard_deviation
+        return self.interval(distribution)[0]
+
+    def lower_bound_tensor(
+        self,
+        mean: tf.Tensor,
+        sigma: tf.Tensor,
+        lower_quantile: tf.Tensor | None = None,
+    ) -> tf.Tensor:
+        """TensorFlow equivalent of ``lower_bound`` for differentiable design."""
+        if self.status != "available":
+            raise ValueError(f"Hardness calibration is unavailable: {self.status}.")
+        if self.mondrian_edges and self.mondrian_corrections:
+            bins = tf.searchsorted(
+                tf.constant(self.mondrian_edges, dtype=mean.dtype), mean, side="right"
+            )
+            correction = tf.gather(
+                tf.constant(self.mondrian_corrections, dtype=mean.dtype), bins
+            )
+        elif self.method == "cqr":
+            correction = tf.fill(tf.shape(mean), tf.cast(self.cqr_correction, mean.dtype))
+        else:
+            correction = tf.fill(
+                tf.shape(mean), tf.cast(self.normalized_residual_quantile, mean.dtype)
+            )
+        if self.method == "cqr":
+            if lower_quantile is None:
+                raise ValueError("CQR tensor lower bound requires a lower quantile.")
+            return lower_quantile - correction
+        return mean - correction * sigma
 
 
 @dataclass(frozen=True)
@@ -113,6 +147,37 @@ class ProbabilityCalibration:
             return np.full_like(calibrated, np.nan, dtype=np.float32)
         bins = np.digitize(calibrated, np.asarray(self.lower_bin_edges), right=False)
         return np.asarray(self.lower_bin_bounds, dtype=np.float32)[bins]
+
+    def lower_bound_tensor(self, probability: tf.Tensor) -> tf.Tensor:
+        """Exact calibrated/Wilson forward value with a smooth Platt STE gradient."""
+        if self.status != "available" or not self.lower_bin_bounds:
+            raise ValueError(f"P_glass calibration is unavailable: {self.status}.")
+        p = tf.clip_by_value(probability, 1.0e-7, 1.0 - 1.0e-7)
+        logit = tf.math.log(p / (1.0 - p))
+        smooth = tf.math.sigmoid(
+            tf.cast(self.coefficient, p.dtype) * logit + tf.cast(self.intercept, p.dtype)
+        )
+        if self.method == "isotonic" and self.x_thresholds:
+            x = tf.constant(self.x_thresholds, dtype=p.dtype)
+            y = tf.constant(self.y_thresholds, dtype=p.dtype)
+            right = tf.clip_by_value(tf.searchsorted(x, p, side="right"), 1, tf.size(x) - 1)
+            left = right - 1
+            x0, x1 = tf.gather(x, left), tf.gather(x, right)
+            y0, y1 = tf.gather(y, left), tf.gather(y, right)
+            fraction = tf.math.divide_no_nan(p - x0, x1 - x0)
+            isotonic = tf.where(p <= x[0], y[0], tf.where(p >= x[-1], y[-1], y0 + fraction * (y1 - y0)))
+            calibrated = smooth + tf.stop_gradient(isotonic - smooth)
+        else:
+            calibrated = smooth
+        bins = tf.searchsorted(
+            tf.constant(self.lower_bin_edges, dtype=p.dtype), calibrated, side="right"
+        )
+        discrete_lower = tf.gather(
+            tf.constant(self.lower_bin_bounds, dtype=p.dtype), bins
+        )
+        # The forward pass is exactly the same discrete lower bound used by
+        # ranking; the backward pass follows the smooth Platt surrogate.
+        return smooth + tf.stop_gradient(discrete_lower - smooth)
 
 
 @dataclass(frozen=True)
@@ -191,6 +256,7 @@ def ensemble_predict(
     hardness_scale: float,
     batch_size: int = 512,
     alpha: float = 0.10,
+    expand_cqr_with_epistemic: bool = True,
 ) -> PredictiveDistribution:
     """Combine independent heteroscedastic members in physical HV units.
 
@@ -243,12 +309,18 @@ def ensemble_predict(
         return combine_ensemble_predictions(np.asarray(member_means), np.asarray(member_variances))
     means_array = np.asarray(member_means)
     epistemic = np.var(means_array, axis=0, ddof=0)
+    lower = np.mean(np.asarray(member_lower), axis=0)
+    upper = np.mean(np.asarray(member_upper), axis=0)
+    if expand_cqr_with_epistemic:
+        expansion = NormalDist().inv_cdf(1.0 - alpha / 2.0) * np.sqrt(epistemic)
+        lower = lower - expansion
+        upper = upper + expansion
     return PredictiveDistribution(
         samples=means_array.astype(np.float32), mean=means_array.mean(axis=0).astype(np.float32),
         standard_deviation=np.sqrt(epistemic).astype(np.float32),
         epistemic_variance=epistemic.astype(np.float32),
-        lower_quantile=np.mean(np.asarray(member_lower), axis=0).astype(np.float32),
-        upper_quantile=np.mean(np.asarray(member_upper), axis=0).astype(np.float32),
+        lower_quantile=lower.astype(np.float32), upper_quantile=upper.astype(np.float32),
+        uncertainty_kind="epistemic",
     )
 
 
@@ -261,6 +333,7 @@ def mc_predict(
     seed: int = 1,
     batch_size: int = 512,
     alpha: float = 0.10,
+    expand_cqr_with_epistemic: bool = True,
 ) -> PredictiveDistribution:
     """Sample epistemic predictions with dropout active and BN frozen."""
     if passes < 2:
@@ -334,6 +407,10 @@ def mc_predict(
         total = epistemic
         lower_quantile = np.nanmean(lower_samples, axis=0).astype(np.float32)
         upper_quantile = np.nanmean(upper_samples, axis=0).astype(np.float32)
+        if expand_cqr_with_epistemic:
+            expansion = NormalDist().inv_cdf(1.0 - alpha / 2.0) * np.sqrt(epistemic)
+            lower_quantile -= expansion
+            upper_quantile += expansion
     return PredictiveDistribution(
         samples=samples,
         mean=samples.mean(axis=0).astype(np.float32),
@@ -342,6 +419,36 @@ def mc_predict(
         epistemic_variance=epistemic.astype(np.float32),
         lower_quantile=lower_quantile,
         upper_quantile=upper_quantile,
+        uncertainty_kind="total" if aleatoric is not None else "epistemic",
+    )
+
+
+def _mondrian_parameters(
+    scores: np.ndarray,
+    means: np.ndarray,
+    global_correction: float,
+    config: UncertaintyConfig,
+) -> tuple[tuple[float, ...], tuple[float, ...], tuple[int, ...]]:
+    if config.mondrian_bins <= 1:
+        return (), (), ()
+    candidate_edges = np.unique(
+        np.quantile(means, np.linspace(0.0, 1.0, config.mondrian_bins + 1)[1:-1])
+    )
+    bins = np.digitize(means, candidate_edges, right=False)
+    corrections: list[float] = []
+    counts: list[int] = []
+    for bin_index in range(len(candidate_edges) + 1):
+        selected = scores[bins == bin_index]
+        counts.append(int(selected.size))
+        if selected.size < config.minimum_mondrian_bin_labels:
+            corrections.append(global_correction)
+            continue
+        level = min(1.0, np.ceil((selected.size + 1) * (1.0 - config.alpha)) / selected.size)
+        corrections.append(float(np.quantile(selected, level, method="higher")))
+    return (
+        tuple(float(value) for value in candidate_edges),
+        tuple(corrections),
+        tuple(counts),
     )
 
 
@@ -356,12 +463,14 @@ def calibrate_uncertainty(
     """Calibrate predictive scale using only reserved calibration observations."""
     if isinstance(model, (list, tuple)):
         distribution = ensemble_predict(
-            model, partition_model_inputs(calibration), hardness_mean, hardness_scale, alpha=config.alpha
+            model, partition_model_inputs(calibration), hardness_mean, hardness_scale, alpha=config.alpha,
+            expand_cqr_with_epistemic=config.expand_cqr_with_epistemic,
         )
     else:
         distribution = mc_predict(
             model, partition_model_inputs(calibration), hardness_mean, hardness_scale,
             config.calibration_passes, seed, alpha=config.alpha,
+            expand_cqr_with_epistemic=config.expand_cqr_with_epistemic,
         )
     observed_mask = calibration.task_masks["hardness"].astype(bool)
     if observed_mask.sum() < 2:
@@ -375,27 +484,9 @@ def calibrate_uncertainty(
         scores = np.maximum.reduce([lower - observed_values, observed_values - upper, np.zeros(n)])
         quantile_level = min(1.0, np.ceil((n + 1) * (1.0 - config.alpha)) / n)
         correction = float(np.quantile(scores, quantile_level, method="higher"))
-        edges: tuple[float, ...] = ()
-        corrections: tuple[float, ...] = ()
-        counts: tuple[int, ...] = ()
-        if config.mondrian_bins > 1:
-            means = distribution.mean[observed_mask]
-            candidate_edges = np.unique(
-                np.quantile(means, np.linspace(0.0, 1.0, config.mondrian_bins + 1)[1:-1])
-            )
-            bins = np.digitize(means, candidate_edges, right=False)
-            local: list[float] = []
-            local_counts: list[int] = []
-            for bin_index in range(len(candidate_edges) + 1):
-                selected = scores[bins == bin_index]
-                local_counts.append(int(selected.size))
-                if selected.size < config.minimum_mondrian_bin_labels:
-                    local.append(correction)
-                    continue
-                level = min(1.0, np.ceil((selected.size + 1) * (1.0 - config.alpha)) / selected.size)
-                local.append(float(np.quantile(selected, level, method="higher")))
-            edges, corrections = tuple(float(value) for value in candidate_edges), tuple(local)
-            counts = tuple(local_counts)
+        edges, corrections, counts = _mondrian_parameters(
+            scores, distribution.mean[observed_mask], correction, config
+        )
         return UncertaintyCalibration(
             0.0, config.alpha, n, method="cqr", cqr_correction=correction,
             mondrian_edges=edges, mondrian_corrections=corrections, status=status,
@@ -406,7 +497,14 @@ def calibrate_uncertainty(
     # Finite-sample split-conformal quantile ("higher" prevents interpolation).
     quantile_level = min(1.0, np.ceil((n + 1) * (1.0 - config.alpha)) / n)
     quantile = float(np.quantile(scores, quantile_level, method="higher"))
-    return UncertaintyCalibration(quantile, config.alpha, n, status=status), distribution
+    edges, corrections, counts = _mondrian_parameters(
+        scores, distribution.mean[observed_mask], quantile, config
+    )
+    return UncertaintyCalibration(
+        quantile, config.alpha, n, method="normalized_residual",
+        mondrian_edges=edges, mondrian_corrections=corrections,
+        mondrian_counts=counts, status=status,
+    ), distribution
 
 
 def _expected_calibration_error(labels: np.ndarray, probabilities: np.ndarray, bins: int = 10) -> float:
@@ -477,16 +575,19 @@ def calibrate_multitask(
         y_thresholds: tuple[float, ...] = ()
         coefficient, intercept = 1.0, 0.0
         if is_binary and labels.size >= 2 and np.unique(labels).size == 2:
+            logits = np.log(
+                np.clip(raw, 1.0e-7, 1.0 - 1.0e-7)
+                / np.clip(1.0 - raw, 1.0e-7, 1.0)
+            )
+            platt = LogisticRegression().fit(logits[:, None], labels)
+            coefficient, intercept = float(platt.coef_[0, 0]), float(platt.intercept_[0])
             if config.probability_calibration == "isotonic":
                 estimator = IsotonicRegression(out_of_bounds="clip").fit(raw, labels)
                 x_thresholds = tuple(float(value) for value in estimator.X_thresholds_)
                 y_thresholds = tuple(float(value) for value in estimator.y_thresholds_)
                 calibrated = estimator.predict(raw)
             else:
-                logits = np.log(np.clip(raw, 1.0e-7, 1.0 - 1.0e-7) / np.clip(1.0 - raw, 1.0e-7, 1.0))
-                estimator = LogisticRegression().fit(logits[:, None], labels)
-                coefficient, intercept = float(estimator.coef_[0, 0]), float(estimator.intercept_[0])
-                calibrated = estimator.predict_proba(logits[:, None])[:, 1]
+                calibrated = platt.predict_proba(logits[:, None])[:, 1]
         else:
             calibrated = np.clip(raw, 0.0, 1.0)
         edge_values = np.unique(np.quantile(
@@ -531,9 +632,11 @@ def predict_partition(
 ) -> PredictiveDistribution:
     if isinstance(model, (list, tuple)):
         return ensemble_predict(
-            model, partition_model_inputs(partition), hardness_mean, hardness_scale, alpha=config.alpha
+            model, partition_model_inputs(partition), hardness_mean, hardness_scale, alpha=config.alpha,
+            expand_cqr_with_epistemic=config.expand_cqr_with_epistemic,
         )
     return mc_predict(
         model, partition_model_inputs(partition), hardness_mean, hardness_scale,
         config.evaluation_passes, seed, alpha=config.alpha,
+        expand_cqr_with_epistemic=config.expand_cqr_with_epistemic,
     )

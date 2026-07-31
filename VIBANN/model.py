@@ -329,8 +329,12 @@ class HeteroscedasticVIBANN(keras.Model):
                     p_weight = tf.cast(tf.reshape(sample_weight.get("P_glass"), (-1,)), probability.dtype)
                     t_weight = tf.cast(tf.reshape(sample_weight.get(task), (-1,)), probability.dtype)
                     joint_weight = tf.minimum(p_weight, t_weight)
+                joint_count = tf.reduce_sum(tf.cast(joint_weight > 0.0, probability.dtype))
                 denominator = tf.reduce_sum(joint_weight)
-                available = tf.cast(denominator > 1.0e-6, probability.dtype)
+                minimum_joint = tf.cast(
+                    getattr(self, "_gfa_min_joint_labels", 8), probability.dtype
+                )
+                available = tf.cast(joint_count >= minimum_joint, probability.dtype)
                 denominator = tf.maximum(denominator, tf.cast(1.0e-6, probability.dtype))
                 value = tf.reshape(y_pred[task], (-1,))
                 p_center = probability - tf.reduce_sum(joint_weight * probability) / denominator
@@ -345,25 +349,6 @@ class HeteroscedasticVIBANN(keras.Model):
                 consistency += available * tf.nn.relu(target_correlation - correlation)
             total_loss += tf.cast(consistency_weight, probability.dtype) * consistency
         return total_loss
-
-
-@keras.utils.register_keras_serializable(package="VIBANN")
-class DerivedDeltaTx(keras.layers.Layer):
-    """Enforce Delta_Tx = Tx - Tg in physical units."""
-
-    def __init__(self, task_means: dict[str, float], task_scales: dict[str, float], **kwargs: Any):
-        super().__init__(**kwargs)
-        self.task_means = {name: float(task_means[name]) for name in ("Tg", "Tx", "Delta_Tx")}
-        self.task_scales = {name: float(task_scales[name]) for name in ("Tg", "Tx", "Delta_Tx")}
-
-    def call(self, inputs: tuple[tf.Tensor, tf.Tensor]) -> tf.Tensor:
-        tg, tx = inputs
-        tg_physical = tg * self.task_scales["Tg"] + self.task_means["Tg"]
-        tx_physical = tx * self.task_scales["Tx"] + self.task_means["Tx"]
-        return (tx_physical - tg_physical - self.task_means["Delta_Tx"]) / self.task_scales["Delta_Tx"]
-
-    def get_config(self) -> dict[str, Any]:
-        return {**super().get_config(), "task_means": self.task_means, "task_scales": self.task_scales}
 
 
 @keras.utils.register_keras_serializable(package="VIBANN")
@@ -1019,7 +1004,6 @@ CUSTOM_OBJECTS = {
     "OrderedThermalHead": OrderedThermalHead,
     "DisentangledFusion": DisentangledFusion,
     "HeteroscedasticVIBANN": HeteroscedasticVIBANN,
-    "DerivedDeltaTx": DerivedDeltaTx,
     "SparseSimplexDecoder": SparseSimplexDecoder,
     "ElementTokenFusion": ElementTokenFusion,
     "GlobalStateEncoder": GlobalStateEncoder,

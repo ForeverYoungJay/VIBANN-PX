@@ -146,7 +146,8 @@ L = sum_t w_t * sum_i(m_it * L_it) / sum_i(m_it)
 `P_glass` 使用 binary cross-entropy，其他物性使用 MSE。任务权重在
 `training.task_loss_weights` 中配置。
 只在 `P_glass/Delta_Tx/Dc` 标签共同存在的 batch 上，模型可使用低权重正相关
-GFA consistency 正则；它不假设三者存在确定函数关系，并可在消融中关闭。
+GFA consistency 正则；联合标注少于 `training.gfa_min_joint_labels=8` 时该项严格为零，
+避免小样本方差导致相关系数梯度爆炸。它不假设三者存在确定函数关系，并可消融。
 
 成分解码器使用 Gumbel selector 学习每个元素的存在概率，推理时根据概率阈值自动
 决定元素数，然后对选中元素的正值含量做 masked simplex 归一化。未选元素严格
@@ -157,14 +158,17 @@ GFA consistency 正则；它不假设三者存在确定函数关系，并可在�
 context latent 为 4 维；默认目标 KL/dimension 分别为 0.15 和 0.10。成分 decoder 与
 context latent 没有计算图连接，因此改变载荷或制备条件不会改变重构成分。
 
-硬度不确定性模式互斥：`cqr` 使用非交叉分位曲线和 pinball loss；
+硬度不确定性模式互斥：`cqr` 使用非交叉分位曲线，q50 用 MAE 学习
+条件中位数，其他分位使用 pinball loss；
 `gaussian_nll` 使用均值曲线与 log-variance。不会把 NLL 和 pinball 叠到同一个头上。
+因此 CQR 的主点预测指标是 MAE；RMSE/R² 仍作为辅助可比指标报告。
 
 ## Deep ensemble、异方差头与 conformal calibration
 
 默认用 `training.seeds=[1,2,3,4,5]` 训练 5 个独立初始化的模型。连续辅助任务
-拥有各自的 aleatoric 头；硬度 CQR 使用 split CQR 校准，并按预测硬度分组做
-Mondrian correction。Gaussian 模式下使用总方差：
+拥有各自的 aleatoric 头。CQR 与 Gaussian 都可按预测硬度分组做 Mondrian
+correction，因此 CQR/Gaussian 和 global/Mondrian 是可独立消融的两个因子。
+Gaussian 模式下使用总方差：
 
 ```text
 mu_bar          = mean_k(mu_k)
@@ -176,6 +180,9 @@ var_total       = var_aleatoric + var_epistemic
 保留的 calibration partition 用有限样本 split-conformal quantile 校准
 `abs(y-mu_bar)/sigma_total`。预测区间和候选排序使用
 `LCB_H = mu_bar - kappa * sigma_total`，其中默认的 `kappa` 由 conformal 校准得到。
+在 CQR 模式下，标准差只表示 ensemble epistemic dispersion，因此输出列名为
+`epistemic_sigma_HV` 而非 `total_sigma_HV`。成员分位数平均后还会用 q50 的成员间
+dispersion 向两侧展宽，再由 CQR conformal correction 校正最终覆盖率。
 连续任务按任务独立做 normalized-residual conformal。`P_glass` 单独使用
 isotonic/Platt，报告 ECE 和 Brier，且硬约束使用分箱 Wilson 单侧下界。校准标签或
 正负类样本不足时显式标记 `unavailable`，该任务不得进入 robust Pareto。
@@ -184,8 +191,12 @@ isotonic/Platt，报告 ECE 和 Brier，且硬约束使用分箱 Wilson 单侧�
 
 候选表同时保留硬度 CQR/LCB、校准后 `P_glass` 单侧下界、`Delta_Tx`
 和 `Dc` 的校准下界。只有通过数据支持域、novelty、不确定性和用户硬约束的
-候选才进入 Pareto front。加权分数仅用于 Pareto front 内排序，不替代非支配判定。
-梯度 refinement 也使用同一组多目标代理目标，最终候选仍要经过非可导校准器重新评估。
+候选才进入 Pareto front。加权分数仅用于展示排序，不替代非支配判定。
+每个待精修候选分配一组随机 Dirichlet/Chebyshev 权重，从多个方向追踪非凸 Pareto front。
+精修的前向目标与排序使用同一组校准鲁棒值：硬度使用 Mondrian CQR/LCB，
+`P_glass` 使用 isotonic+Wilson 下界，连续任务使用校准 LCB。isotonic/Wilson
+的不可导前向值通过 Platt straight-through surrogate 传播梯度。硬约束在精修中有显式
+违约惩罚，并为每个候选保留整个迭代过程中目标最好的可行 latent。
 
 逆向设计的 GMM、候选采样与梯度搜索只作用于 `z_chemical`。指定的 global state 通过
 `z_context` 固定条件化硬度预测，从而区分“寻找新化学成分”和“选择实验条件”。
@@ -262,7 +273,8 @@ uv run python -m VIBANN.cli inverse-design --data data/H_v_dataset.csv \
 uv run python scripts/run_ablations.py --data data/H_v_dataset.csv --output outputs/ablations
 ```
 
-可先加 `--dry-run` 只生成 resolved config。当前矩阵包含 CQR/Gaussian、无物理边、
+可先加 `--dry-run` 只生成 resolved config。当前矩阵包含 CQR/Gaussian × global/Mondrian
+的双因子组合、无物理边、
 无 process context、无 disentangle、单任务、无 family-frequency weighting 和
 global/Mondrian conformal 消融。
 

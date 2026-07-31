@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from statistics import NormalDist
 
 import numpy as np
 import pandas as pd
@@ -26,25 +27,34 @@ def _members(model: ModelOrEnsemble) -> tuple[keras.Model, ...]:
 
 
 def _pareto_front(values: np.ndarray, epsilon: float = 1.0e-9) -> np.ndarray:
-    """Incremental nondominated front for maximization objectives."""
-    front: list[int] = []
-    for index, candidate in enumerate(np.asarray(values, dtype=np.float64)):
+    """Presorted, vectorized skyline for maximization objectives."""
+    matrix = np.asarray(values, dtype=np.float64)
+    if matrix.ndim != 2:
+        raise ValueError("Pareto values must be a two-dimensional matrix.")
+    # Descending lexicographic order makes strong candidates enter the skyline
+    # early; dominance comparisons against the usually small front are vectorized.
+    order = np.lexsort(tuple(-matrix[:, column] for column in reversed(range(matrix.shape[1]))))
+    front_indices = np.empty(0, dtype=np.int64)
+    front_values = np.empty((0, matrix.shape[1]), dtype=np.float64)
+    for index in order:
+        candidate = matrix[index]
         if not np.all(np.isfinite(candidate)):
             continue
-        dominated = False
-        survivors: list[int] = []
-        for incumbent_index in front:
-            incumbent = values[incumbent_index]
-            if np.all(incumbent >= candidate - epsilon) and np.any(incumbent > candidate + epsilon):
-                dominated = True
-                break
-            if not (np.all(candidate >= incumbent - epsilon) and np.any(candidate > incumbent + epsilon)):
-                survivors.append(incumbent_index)
-        if not dominated:
-            survivors.append(index)
-            front = survivors
-    mask = np.zeros(len(values), dtype=bool)
-    mask[front] = True
+        if front_values.size:
+            dominated = np.all(front_values >= candidate - epsilon, axis=1) & np.any(
+                front_values > candidate + epsilon, axis=1
+            )
+            if dominated.any():
+                continue
+            candidate_dominates = np.all(candidate >= front_values - epsilon, axis=1) & np.any(
+                candidate > front_values + epsilon, axis=1
+            )
+            front_values = front_values[~candidate_dominates]
+            front_indices = front_indices[~candidate_dominates]
+        front_values = np.vstack([front_values, candidate])
+        front_indices = np.append(front_indices, index)
+    mask = np.zeros(len(matrix), dtype=bool)
+    mask[front_indices] = True
     return mask
 
 
@@ -103,14 +113,17 @@ def _distribution(
     passes: int,
     seed: int,
     alpha: float = 0.10,
+    expand_cqr_with_epistemic: bool = True,
 ) -> PredictiveDistribution:
     members = _members(model)
     if len(members) > 1:
         return ensemble_predict(
             members, inputs, data.hardness_mean, data.hardness_scale, alpha=alpha
+            , expand_cqr_with_epistemic=expand_cqr_with_epistemic
         )
     return mc_predict(
-        members[0], inputs, data.hardness_mean, data.hardness_scale, passes, seed, alpha=alpha
+        members[0], inputs, data.hardness_mean, data.hardness_scale, passes, seed, alpha=alpha,
+        expand_cqr_with_epistemic=expand_cqr_with_epistemic,
     )
 
 
@@ -259,6 +272,7 @@ def calibrate_design_thresholds(
         uncertainty.calibration_passes,
         design.seed + 50_000,
         uncertainty.alpha,
+        uncertainty.expand_cqr_with_epistemic,
     )
     sigma_reference = float(
         np.quantile(calibration_distribution.standard_deviation, design.uncertainty_quantile)
@@ -312,6 +326,7 @@ def sample_candidates(
         uncertainty.evaluation_passes,
         design.seed + 100_000,
         uncertainty.alpha,
+        uncertainty.expand_cqr_with_epistemic,
     )
     log_density = space.density.score_samples(latent)
     novelty = _nearest_distances(data.train.composition, composition)
@@ -325,13 +340,13 @@ def sample_candidates(
     table = pd.DataFrame(
         {
             "predicted_HV": distribution.mean,
-            "total_sigma_HV": distribution.standard_deviation,
             "lower_bound_HV": lower_bound,
             "latent_log_density": log_density,
             "novelty_distance": novelty,
             "accepted": accepted,
         }
     )
+    table[f"{distribution.uncertainty_kind}_sigma_HV"] = distribution.standard_deviation
     if distribution.aleatoric_variance is not None:
         table["aleatoric_sigma_HV"] = np.sqrt(distribution.aleatoric_variance)
     if distribution.epistemic_variance is not None:
@@ -428,6 +443,7 @@ def sample_candidates(
         upper_quantile=(
             None if distribution.upper_quantile is None else distribution.upper_quantile[keep]
         ),
+        uncertainty_kind=distribution.uncertainty_kind,
     ), thresholds)
 
 
@@ -444,6 +460,8 @@ def refine_latents(
     design: DesignConfig | None = None,
     multitask_calibration: MultitaskCalibration | None = None,
     hardness_alpha: float = 0.10,
+    hardness_calibration: UncertaintyCalibration | None = None,
+    expand_cqr_with_epistemic: bool = True,
 ) -> np.ndarray:
     """Refine latents through decoder -> full model using one consistent simplex.
 
@@ -462,6 +480,34 @@ def refine_latents(
     edge_features_3d = tf.constant(data.element_edge_features, dtype=tf.float32)
     members = _members(model)
     design = design or DesignConfig()
+    objective_names = [name for name, weight in design.objective_weights.items() if weight > 0.0]
+    required_tasks = set(objective_names).union(design.minimum_constraints)
+    if "hardness" in required_tasks and (
+        hardness_calibration is None or hardness_calibration.status != "available"
+    ):
+        raise ValueError("Differentiable design requires available hardness calibration.")
+    if "P_glass" in required_tasks and (
+        multitask_calibration is None
+        or multitask_calibration.probability is None
+        or multitask_calibration.probability.status != "available"
+    ):
+        raise ValueError("Differentiable design requires available P_glass calibration.")
+    for task in required_tasks.intersection({"Delta_Tx", "Dc"}):
+        item = None if multitask_calibration is None else multitask_calibration.continuous.get(task)
+        if item is None or item.status != "available":
+            raise ValueError(f"Differentiable design requires available {task} calibration.")
+    configured_weights = np.asarray([design.objective_weights[name] for name in objective_names], dtype=np.float32)
+    configured_weights /= configured_weights.sum()
+    rng = np.random.default_rng(seed)
+    if design.refinement_scalarization == "random_chebyshev":
+        concentration = configured_weights * design.chebyshev_concentration + 0.10
+        refinement_weights = rng.dirichlet(concentration, size=len(initial_latents)).astype(np.float32)
+    else:
+        refinement_weights = np.tile(configured_weights, (len(initial_latents), 1))
+    refinement_weights_tf = tf.constant(refinement_weights, dtype=tf.float32)
+    best_latent = tf.Variable(np.asarray(initial_latents, dtype=np.float32), trainable=False)
+    best_score = tf.Variable(np.full(len(initial_latents), -np.inf, dtype=np.float32), trainable=False)
+    ideal_point: tf.Tensor | None = None
     for member in members:
         set_mc_dropout(member, len(members) == 1)
     # The representative decoder remains deterministic. For an ensemble, the
@@ -469,6 +515,7 @@ def refine_latents(
     set_mc_dropout(space.decoder, False)
     try:
         for step in range(steps):
+            latent_snapshot = tf.identity(latent)
             with tf.GradientTape() as tape:
                 composition = space.decoder(latent, training=False)
                 batch_size = tf.shape(composition)[0]
@@ -490,8 +537,6 @@ def refine_latents(
                     "global_categorical": global_categorical,
                     "load_raw": load_raw,
                 }
-                predictions = []
-                aleatoric_variances = []
                 outputs_for_objectives: list[dict[str, tf.Tensor]] = []
                 prediction_models = members if len(members) > 1 else members * mc_passes
                 for pass_index, member in enumerate(prediction_models):
@@ -499,70 +544,114 @@ def refine_latents(
                         tf.keras.utils.set_random_seed(seed + step * mc_passes + pass_index)
                     output = member(token_inputs, training=False)
                     outputs_for_objectives.append(output)
-                    scaled = tf.reshape(output["hardness"], (-1,))
-                    predictions.append(scaled * data.hardness_scale + data.hardness_mean)
-                    if "hardness_log_variance" in output:
-                        log_variance = tf.clip_by_value(
-                            tf.reshape(output["hardness_log_variance"], (-1,)), -12.0, 12.0
-                        )
-                        aleatoric_variances.append(tf.exp(log_variance) * data.hardness_scale**2)
-                samples = tf.stack(predictions)
-                mean = tf.reduce_mean(samples, axis=0)
-                epistemic_variance = tf.math.reduce_variance(samples, axis=0)
-                if aleatoric_variances:
-                    aleatoric_variance = tf.reduce_mean(tf.stack(aleatoric_variances), axis=0)
-                    sigma = tf.sqrt(tf.maximum(aleatoric_variance + epistemic_variance, 0.0))
-                else:
-                    sigma = tf.sqrt(tf.maximum(epistemic_variance, 0.0))
-                if "hardness_log_variance" in outputs_for_objectives[0]:
-                    hardness_robust = mean - lcb_multiplier * sigma
-                else:
-                    lower_name = f"hardness_q{int(round(50 * hardness_alpha)):02d}"
-                    hardness_robust = tf.reduce_mean(tf.stack([
-                        tf.reshape(output[lower_name], (-1,)) * data.hardness_scale
+                robust_physical: dict[str, tf.Tensor] = {}
+                if "hardness" in required_tasks:
+                    hardness_samples = tf.stack([
+                        tf.reshape(output["hardness"], (-1,)) * data.hardness_scale
                         + data.hardness_mean for output in outputs_for_objectives
-                    ]), axis=0)
-
-                utilities: list[tf.Tensor] = []
-                for task, weight in design.objective_weights.items():
-                    if weight <= 0.0:
-                        continue
-                    if task == "hardness":
-                        robust = hardness_robust / max(data.hardness_scale, 1.0e-8)
-                    elif task == "P_glass":
-                        robust = tf.reduce_mean(tf.stack([
-                            tf.reshape(output["P_glass"], (-1,)) for output in outputs_for_objectives
+                    ])
+                    hardness_mean = tf.reduce_mean(hardness_samples, axis=0)
+                    hardness_epistemic = tf.math.reduce_variance(hardness_samples, axis=0)
+                    if "hardness_log_variance" in outputs_for_objectives[0]:
+                        hardness_aleatoric = tf.reduce_mean(tf.stack([
+                            tf.exp(tf.clip_by_value(
+                                tf.reshape(output["hardness_log_variance"], (-1,)), -12.0, 12.0
+                            )) * data.hardness_scale**2 for output in outputs_for_objectives
                         ]), axis=0)
-                    elif task in {"Delta_Tx", "Dc"}:
-                        task_samples = tf.stack([
-                            tf.reshape(output[task], (-1,)) for output in outputs_for_objectives
-                        ])
-                        task_mean = tf.reduce_mean(task_samples, axis=0)
-                        task_epistemic = tf.math.reduce_variance(task_samples, axis=0)
-                        variance_name = f"{task}_log_variance"
-                        if variance_name in outputs_for_objectives[0]:
-                            task_aleatoric = tf.reduce_mean(tf.stack([
-                                tf.exp(tf.clip_by_value(tf.reshape(output[variance_name], (-1,)), -12.0, 12.0))
-                                for output in outputs_for_objectives
-                            ]), axis=0)
-                        else:
-                            task_aleatoric = tf.zeros_like(task_epistemic)
-                        multiplier = 0.0
-                        if multitask_calibration is not None and task in multitask_calibration.continuous:
-                            item = multitask_calibration.continuous[task]
-                            if item.status == "available":
-                                multiplier = item.residual_quantile
-                        robust = task_mean - tf.cast(multiplier, task_mean.dtype) * tf.sqrt(
-                            tf.maximum(task_epistemic + task_aleatoric, 0.0)
+                        hardness_sigma = tf.sqrt(tf.maximum(
+                            hardness_epistemic + hardness_aleatoric, 0.0
+                        ))
+                        lower_quantile = None
+                    else:
+                        hardness_sigma = tf.sqrt(tf.maximum(hardness_epistemic, 0.0))
+                        lower_name = f"hardness_q{int(round(50 * hardness_alpha)):02d}"
+                        lower_quantile = tf.reduce_mean(tf.stack([
+                            tf.reshape(output[lower_name], (-1,)) * data.hardness_scale
+                            + data.hardness_mean for output in outputs_for_objectives
+                        ]), axis=0)
+                        if expand_cqr_with_epistemic:
+                            z = NormalDist().inv_cdf(1.0 - hardness_alpha / 2.0)
+                            lower_quantile -= tf.cast(z, lower_quantile.dtype) * hardness_sigma
+                    if hardness_calibration is not None:
+                        robust_physical["hardness"] = hardness_calibration.lower_bound_tensor(
+                            hardness_mean, hardness_sigma, lower_quantile
                         )
                     else:
-                        continue
+                        robust_physical["hardness"] = hardness_mean - lcb_multiplier * hardness_sigma
+
+                if "P_glass" in required_tasks:
+                    raw_probability = tf.reduce_mean(tf.stack([
+                        tf.reshape(output["P_glass"], (-1,)) for output in outputs_for_objectives
+                    ]), axis=0)
+                    assert multitask_calibration is not None and multitask_calibration.probability is not None
+                    robust_physical["P_glass"] = multitask_calibration.probability.lower_bound_tensor(
+                        raw_probability
+                    )
+
+                for task in required_tasks.intersection({"Delta_Tx", "Dc"}):
+                    task_samples = tf.stack([
+                        tf.reshape(output[task], (-1,)) for output in outputs_for_objectives
+                    ])
+                    task_mean = tf.reduce_mean(task_samples, axis=0)
+                    task_epistemic = tf.math.reduce_variance(task_samples, axis=0)
+                    variance_name = f"{task}_log_variance"
+                    task_aleatoric = tf.reduce_mean(tf.stack([
+                        tf.exp(tf.clip_by_value(
+                            tf.reshape(output[variance_name], (-1,)), -12.0, 12.0
+                        )) for output in outputs_for_objectives
+                    ]), axis=0)
+                    item = multitask_calibration.continuous[task]  # validated above
+                    robust_scaled = task_mean - tf.cast(item.residual_quantile, task_mean.dtype) * tf.sqrt(
+                        tf.maximum(task_epistemic + task_aleatoric, 0.0)
+                    )
+                    robust_physical[task] = (
+                        robust_scaled * data.task_scales[task] + data.task_means[task]
+                    )
+
+                utility_columns: list[tf.Tensor] = []
+                for task in objective_names:
+                    scale = 1.0 if task == "P_glass" else data.task_scales[
+                        "hardness" if task == "hardness" else task
+                    ]
+                    centre = 0.0 if task == "P_glass" else data.task_means[
+                        "hardness" if task == "hardness" else task
+                    ]
+                    standardized = (robust_physical[task] - centre) / max(scale, 1.0e-8)
                     direction = 1.0 if design.objective_directions[task] == "maximize" else -1.0
-                    utilities.append(tf.cast(weight * direction, robust.dtype) * robust)
-                multiobjective_utility = tf.add_n(utilities) if utilities else hardness_robust
+                    utility_columns.append(tf.cast(direction, standardized.dtype) * standardized)
+                utility_matrix = tf.stack(utility_columns, axis=1)
+                if design.refinement_scalarization == "random_chebyshev":
+                    if ideal_point is None:
+                        ideal_point = tf.stop_gradient(tf.reduce_max(utility_matrix, axis=0) + 0.10)
+                    weighted_gap = refinement_weights_tf * (ideal_point[None, :] - utility_matrix)
+                    scalarized = -tf.reduce_max(weighted_gap, axis=1)
+                    scalarized += tf.cast(design.chebyshev_augmentation, utility_matrix.dtype) * tf.reduce_sum(
+                        refinement_weights_tf * utility_matrix, axis=1
+                    )
+                else:
+                    scalarized = tf.reduce_sum(refinement_weights_tf * utility_matrix, axis=1)
+
+                feasible = tf.ones([batch_size], dtype=tf.bool)
+                constraint_penalty = tf.zeros([batch_size], dtype=tf.float32)
+                for task, minimum in design.minimum_constraints.items():
+                    value = robust_physical[task]
+                    scale = 1.0 if task == "P_glass" else data.task_scales[
+                        "hardness" if task == "hardness" else task
+                    ]
+                    violation = tf.nn.relu(
+                        (tf.cast(minimum, value.dtype) - value) / tf.cast(max(scale, 1.0e-8), value.dtype)
+                    )
+                    constraint_penalty += tf.square(violation)
+                    feasible &= value >= tf.cast(minimum, value.dtype)
+                penalized_utility = scalarized - tf.cast(
+                    design.constraint_penalty_weight, scalarized.dtype
+                ) * constraint_penalty
                 delta = latent - means
                 mahalanobis = tf.einsum("bi,bij,bj->b", delta, precision, delta)
-                objective = -tf.reduce_mean(multiobjective_utility) + 0.01 * tf.reduce_mean(mahalanobis)
+                objective = -tf.reduce_mean(penalized_utility) + 0.01 * tf.reduce_mean(mahalanobis)
+            improvement = feasible & (scalarized > best_score)
+            best_latent.assign(tf.where(improvement[:, None], latent_snapshot, best_latent))
+            best_score.assign(tf.where(improvement, scalarized, best_score))
             gradient = tape.gradient(objective, latent)
             if gradient is None:
                 raise RuntimeError("Latent refinement gradient is disconnected.")
@@ -570,7 +659,9 @@ def refine_latents(
     finally:
         for member in members:
             set_mc_dropout(member, False)
-    return latent.numpy().astype(np.float32)
+    if design.minimum_constraints and np.any(~np.isfinite(best_score.numpy())):
+        raise RuntimeError("Refinement found no feasible iterate for at least one candidate.")
+    return best_latent.numpy().astype(np.float32)
 
 
 def evaluate_compositions(
@@ -593,15 +684,16 @@ def evaluate_compositions(
         data,
     )
     distribution = _distribution(
-        model, inputs, data, uncertainty.evaluation_passes, design.seed + 900_000, uncertainty.alpha
+        model, inputs, data, uncertainty.evaluation_passes, design.seed + 900_000, uncertainty.alpha,
+        uncertainty.expand_cqr_with_epistemic,
     )
     table = pd.DataFrame(
         {
             "predicted_HV": distribution.mean,
-            "total_sigma_HV": distribution.standard_deviation,
             "lower_bound_HV": calibration.lower_bound(distribution),
         }
     )
+    table[f"{distribution.uncertainty_kind}_sigma_HV"] = distribution.standard_deviation
     members = _members(model)
     outputs = [member.predict(inputs, batch_size=512, verbose=0) for member in members]
     for task in ("P_glass", "Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho"):

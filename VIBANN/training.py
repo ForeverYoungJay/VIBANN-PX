@@ -219,11 +219,17 @@ def train_once(data: PreparedData, config: ExperimentConfig, seed: int) -> Train
     model._continuous_aleatoric_tasks = config.model.continuous_aleatoric_tasks
     model._gfa_consistency_weight = config.training.gfa_consistency_weight
     model._gfa_target_correlation = config.training.gfa_target_correlation
-    hardness_loss = TailAwareHardnessLoss(
-        tail_threshold=_tail_threshold_scaled(data, config.training.hardness_tail_quantile),
-        alpha=config.training.hardness_tail_alpha,
-        tail_loss_weight=config.training.hardness_tail_loss_weight,
-    )
+    model._gfa_min_joint_labels = config.training.gfa_min_joint_labels
+    if config.model.hardness_uncertainty_mode == "cqr":
+        # q50 is a conditional median. Upper/lower tails are handled by their
+        # own pinball heads rather than by an MSE-biased point objective.
+        hardness_loss = keras.losses.MeanAbsoluteError()
+    else:
+        hardness_loss = TailAwareHardnessLoss(
+            tail_threshold=_tail_threshold_scaled(data, config.training.hardness_tail_quantile),
+            alpha=config.training.hardness_tail_alpha,
+            tail_loss_weight=config.training.hardness_tail_loss_weight,
+        )
     loss_weights = dict(config.training.task_loss_weights)
     for task in data.task_means:
         if task not in data.active_tasks:

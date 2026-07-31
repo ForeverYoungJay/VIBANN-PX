@@ -126,11 +126,11 @@ def prediction_table(
         {
             "observed_HV": np.asarray(observed).reshape(-1),
             "predicted_HV": distribution.mean,
-            "total_sigma_HV": distribution.standard_deviation,
             "interval_lower_HV": lower,
             "interval_upper_HV": upper,
         }
     )
+    table[f"{distribution.uncertainty_kind}_sigma_HV"] = distribution.standard_deviation
     if distribution.aleatoric_variance is not None:
         table["aleatoric_sigma_HV"] = np.sqrt(distribution.aleatoric_variance)
     if distribution.epistemic_variance is not None:

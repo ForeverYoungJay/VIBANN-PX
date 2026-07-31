@@ -122,6 +122,7 @@ class TrainingConfig:
     quantile_loss_weight: float = 1.0
     gfa_consistency_weight: float = 0.001
     gfa_target_correlation: float = 0.10
+    gfa_min_joint_labels: int = 8
     task_loss_weights: dict[str, float] = field(
         default_factory=lambda: {
             "hardness": 1.0,
@@ -152,6 +153,7 @@ class UncertaintyConfig:
     probability_lower_bound_bins: int = 5
     mondrian_bins: int = 2
     minimum_mondrian_bin_labels: int = 20
+    expand_cqr_with_epistemic: bool = True
 
 
 @dataclass(frozen=True)
@@ -179,6 +181,10 @@ class DesignConfig:
     minimum_constraints: dict[str, float] = field(default_factory=dict)
     require_calibrated_objectives: bool = True
     pareto_epsilon: float = 1.0e-9
+    refinement_scalarization: str = "random_chebyshev"
+    chebyshev_augmentation: float = 0.05
+    chebyshev_concentration: float = 4.0
+    constraint_penalty_weight: float = 25.0
 
 
 @dataclass(frozen=True)
@@ -252,6 +258,8 @@ class ExperimentConfig:
             errors.append("training.gfa_consistency_weight must be non-negative")
         if not -1.0 <= self.training.gfa_target_correlation <= 1.0:
             errors.append("training.gfa_target_correlation must be in [-1, 1]")
+        if self.training.gfa_min_joint_labels < 2:
+            errors.append("training.gfa_min_joint_labels must be at least 2")
         if len(self.training.seeds) < 2 or len(set(self.training.seeds)) != len(self.training.seeds):
             errors.append("training.seeds must contain at least two unique values")
         if not 0.0 < self.uncertainty.alpha < 1.0:
@@ -270,13 +278,23 @@ class ExperimentConfig:
             errors.append("uncertainty.probability_lower_bound_bins must be at least 2")
         if self.design.design_load <= 0.0:
             errors.append("design.design_load must be positive")
+        if self.design.refinement_scalarization not in {"weighted_sum", "random_chebyshev"}:
+            errors.append("design.refinement_scalarization must be weighted_sum or random_chebyshev")
+        if self.design.chebyshev_augmentation < 0.0 or self.design.chebyshev_concentration <= 0.0:
+            errors.append("Chebyshev augmentation must be non-negative and concentration positive")
+        if self.design.constraint_penalty_weight < 0.0:
+            errors.append("design.constraint_penalty_weight must be non-negative")
         if set(self.design.objective_weights) != set(self.design.objective_directions):
             errors.append("design objective weights and directions must have identical keys")
         allowed_objectives = {"hardness", "P_glass", "Delta_Tx", "Dc"}
         if not set(self.design.objective_weights).issubset(allowed_objectives):
             errors.append("design objectives must be hardness, P_glass, Delta_Tx, or Dc")
+        if not set(self.design.minimum_constraints).issubset(allowed_objectives):
+            errors.append("design minimum constraints must target hardness, P_glass, Delta_Tx, or Dc")
         if any(value < 0.0 for value in self.design.objective_weights.values()):
             errors.append("design objective weights must be non-negative")
+        if not any(value > 0.0 for value in self.design.objective_weights.values()):
+            errors.append("at least one design objective weight must be positive")
         if any(value not in {"maximize", "minimize"} for value in self.design.objective_directions.values()):
             errors.append("design objective directions must be maximize or minimize")
         if errors:

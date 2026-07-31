@@ -106,6 +106,7 @@
     "quantile_loss_weight": 1.0,
     "gfa_consistency_weight": 0.001,
     "gfa_target_correlation": 0.10,
+    "gfa_min_joint_labels": 8,
     "task_loss_weights": {
       "hardness": 1.0,
       "P_glass": 0.5,
@@ -131,7 +132,8 @@
     "probability_calibration": "isotonic",
     "probability_lower_bound_bins": 5,
     "mondrian_bins": 2,
-    "minimum_mondrian_bin_labels": 20
+    "minimum_mondrian_bin_labels": 20,
+    "expand_cqr_with_epistemic": true
   },
   "design": {
     "design_load": 0.5,
@@ -152,6 +154,10 @@
     "objective_directions": {"hardness": "maximize", "P_glass": "maximize", "Delta_Tx": "maximize", "Dc": "maximize"},
     "minimum_constraints": {},
     "require_calibrated_objectives": true,
-    "pareto_epsilon": 1e-09
+    "pareto_epsilon": 1e-09,
+    "refinement_scalarization": "random_chebyshev",
+    "chebyshev_augmentation": 0.05,
+    "chebyshev_concentration": 4.0,
+    "constraint_penalty_weight": 25.0
   }
 }

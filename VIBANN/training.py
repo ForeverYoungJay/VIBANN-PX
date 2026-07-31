@@ -227,7 +227,8 @@ def train_once(data: PreparedData, config: ExperimentConfig, seed: int) -> Train
             tail_loss_weight=config.training.hardness_tail_loss_weight,
         )
     elif config.model.hardness_uncertainty_mode == "cqr":
-        # This ablation makes q50 a conventional conditional-median point head.
+        # This ablation keeps the point curve inside the quantile band but
+        # trains its gate with a conventional absolute-error point objective.
         hardness_loss = keras.losses.MeanAbsoluteError()
     else:
         # compute_loss replaces this MSE with Gaussian NLL below.

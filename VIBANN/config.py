@@ -102,6 +102,7 @@ class ModelConfig:
     hardness_exponent_max: float = 1.50
     hardness_uncertainty_mode: str = "cqr"
     hardness_quantiles: tuple[float, ...] = (0.05, 0.10, 0.50, 0.90, 0.95)
+    hardness_point_upper_quantile: float = 0.95
     continuous_aleatoric_tasks: tuple[str, ...] = ("Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho")
     disentangle_weight: float = 0.0
     use_physical_edge_bias: bool = True
@@ -241,6 +242,7 @@ class ExperimentConfig:
             errors.append("model.hardness_quantiles must be unique, sorted, and contain 0.50")
         if any(not 0.0 < value < 1.0 for value in quantiles):
             errors.append("all hardness quantiles must be in (0, 1)")
+        point_upper = self.model.hardness_point_upper_quantile
         if self.model.disentangle_weight < 0.0:
             errors.append("model.disentangle_weight must be non-negative")
         allowed_aleatoric = {"Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho"}
@@ -273,8 +275,18 @@ class ExperimentConfig:
             errors.append("uncertainty.alpha must be in (0, 1)")
         if self.model.hardness_uncertainty_mode == "cqr":
             required = (self.uncertainty.alpha / 2.0, 1.0 - self.uncertainty.alpha / 2.0)
+            if point_upper <= 0.50 or not any(
+                abs(point_upper - value) < 1.0e-8 for value in quantiles
+            ):
+                errors.append(
+                    "model.hardness_point_upper_quantile must be a configured quantile above 0.50"
+                )
             if any(not any(abs(value - candidate) < 1.0e-8 for candidate in quantiles) for value in required):
                 errors.append("CQR hardness quantiles must contain alpha/2 and 1-alpha/2")
+            if point_upper > required[1] + 1.0e-8:
+                errors.append(
+                    "model.hardness_point_upper_quantile cannot exceed the reported CQR upper quantile"
+                )
         if self.uncertainty.probability_calibration not in {"isotonic", "platt"}:
             errors.append("uncertainty.probability_calibration must be isotonic or platt")
         if self.uncertainty.minimum_calibration_labels < 2:

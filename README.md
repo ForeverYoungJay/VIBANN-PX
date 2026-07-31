@@ -276,8 +276,12 @@ uv run python -m VIBANN.cli inverse-design --data data/H_v_dataset.csv \
 uv run python scripts/run_ablations.py --data data/H_v_dataset.csv --output outputs/ablations
 ```
 
-可先加 `--dry-run` 只生成 resolved config。默认 CQR 中，`hardness` 是 tail-aware 点估计头，
-`hardness_q50` 是独立的 pinball(0.5) 条件中位数头；两者不再共用同一个损失。
+可先加 `--dry-run` 只生成 resolved config。默认 CQR 中，`hardness_q50` 由 pinball(0.5)
+学习条件中位数，tail-aware 点估计则结构化为
+`q50 + sigmoid(g) * (q95 - q50)`。门控 `g` 不依赖载荷，因此点曲线在所有正载荷下
+都位于 q50–q95 内，并继承共享 exponent 的正值、单调和不交叉结构。
+tail-aware 损失只更新门控，不向 q50/q95 或共享表示回传，避免通过抬高或拉宽分位数带
+来降低点损失。上界由 `model.hardness_point_upper_quantile` 配置，且不得高于当前 CQR 区间上分位数。
 当前矩阵包含 CQR/Gaussian × global/Mondrian
 的双因子组合、无物理边、
 无 process context、无 disentangle、单任务、无 family-frequency weighting 和

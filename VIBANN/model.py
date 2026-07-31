@@ -174,6 +174,51 @@ class HardnessQuantileCurveLayer(keras.layers.Layer):
 
 
 @keras.utils.register_keras_serializable(package="VIBANN")
+class HardnessPointWithinBand(keras.layers.Layer):
+    """Tail-adaptive point curve structurally bounded by two quantile curves."""
+
+    def __init__(self, quantile_count: int, lower_index: int, upper_index: int, **kwargs: Any):
+        super().__init__(**kwargs)
+        self.quantile_count = int(quantile_count)
+        self.lower_index = int(lower_index)
+        self.upper_index = int(upper_index)
+        self.gate = keras.layers.Dense(1, activation="sigmoid", name="gate")
+
+    def call(
+        self, inputs: tuple[tf.Tensor, tf.Tensor, tf.Tensor, tf.Tensor]
+    ) -> tuple[tf.Tensor, tf.Tensor]:
+        latent, lower_curve, upper_curve, quantile_parameters = inputs
+        # The point loss trains only this gate. Direct gradients into the
+        # quantile curves or their shared representation would contaminate the
+        # pinball estimands by rewarding an artificially shifted/widened band.
+        gate = self.gate(tf.stop_gradient(latent))
+        lower_curve = tf.stop_gradient(lower_curve)
+        upper_curve = tf.stop_gradient(upper_curve)
+        quantile_parameters = tf.stop_gradient(quantile_parameters)
+        point_curve = lower_curve + gate * (upper_curve - lower_curve)
+        asymptotes = quantile_parameters[:, :self.quantile_count]
+        amplitudes = quantile_parameters[:, self.quantile_count:2 * self.quantile_count]
+        exponent = quantile_parameters[:, -1:]
+        point_asymptote = asymptotes[:, self.lower_index:self.lower_index + 1] + gate * (
+            asymptotes[:, self.upper_index:self.upper_index + 1]
+            - asymptotes[:, self.lower_index:self.lower_index + 1]
+        )
+        point_amplitude = amplitudes[:, self.lower_index:self.lower_index + 1] + gate * (
+            amplitudes[:, self.upper_index:self.upper_index + 1]
+            - amplitudes[:, self.lower_index:self.lower_index + 1]
+        )
+        return point_curve, tf.concat([point_asymptote, point_amplitude, exponent], axis=-1)
+
+    def get_config(self) -> dict[str, Any]:
+        return {
+            **super().get_config(),
+            "quantile_count": self.quantile_count,
+            "lower_index": self.lower_index,
+            "upper_index": self.upper_index,
+        }
+
+
+@keras.utils.register_keras_serializable(package="VIBANN")
 class PositivePhysicalHead(keras.layers.Layer):
     """Predict a positive physical property and return its standardized value."""
 
@@ -849,14 +894,6 @@ def build_vibann(
     hardness_hidden = _dense_block(predictor_latent, 64, config.dropout_rate, "hardness_1")
     auxiliary_outputs: dict[str, tf.Tensor] = {}
     if config.hardness_uncertainty_mode == "cqr":
-        # The tail-aware point estimator and the conditional quantiles are
-        # deliberately separate heads. This keeps q50 a true pinball-trained
-        # median while allowing the reported point prediction to target the
-        # high-hardness tail without conflating the two estimands.
-        hardness, hardness_parameters = HardnessCurveLayer(
-            task_means["hardness"], task_scales["hardness"], config.hardness_exponent_min,
-            config.hardness_exponent_max, name="hardness",
-        )(hardness_hidden, load_raw)
         quantile_result = HardnessQuantileCurveLayer(
             task_means["hardness"], task_scales["hardness"], config.hardness_quantiles,
             config.hardness_exponent_min, config.hardness_exponent_max, name="hardness_quantiles",
@@ -865,6 +902,21 @@ def build_vibann(
         quantile_outputs = quantile_result[:-1]
         for quantile, output in zip(config.hardness_quantiles, quantile_outputs):
             auxiliary_outputs[f"hardness_q{int(round(100 * quantile)):02d}"] = output
+        median_index = next(
+            index for index, value in enumerate(config.hardness_quantiles) if abs(value - 0.50) < 1.0e-8
+        )
+        upper_index = next(
+            index for index, value in enumerate(config.hardness_quantiles)
+            if abs(value - config.hardness_point_upper_quantile) < 1.0e-8
+        )
+        hardness, hardness_parameters = HardnessPointWithinBand(
+            len(config.hardness_quantiles), median_index, upper_index, name="hardness"
+        )((
+            hardness_hidden,
+            quantile_outputs[median_index],
+            quantile_outputs[upper_index],
+            quantile_parameters,
+        ))
     else:
         hardness, hardness_parameters = HardnessCurveLayer(
             task_means["hardness"], task_scales["hardness"], config.hardness_exponent_min,
@@ -1007,6 +1059,7 @@ CUSTOM_OBJECTS = {
     "VIBLayer": VIBLayer,
     "HardnessCurveLayer": HardnessCurveLayer,
     "HardnessQuantileCurveLayer": HardnessQuantileCurveLayer,
+    "HardnessPointWithinBand": HardnessPointWithinBand,
     "PositivePhysicalHead": PositivePhysicalHead,
     "OrderedThermalHead": OrderedThermalHead,
     "DisentangledFusion": DisentangledFusion,

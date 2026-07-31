@@ -1,0 +1,51 @@
+{
+  "base_config": "configs/paper_baseline.json",
+  "experiments": {
+    "full": {
+      "model": {
+        "hardness_uncertainty_mode": "cqr",
+        "disentangle_weight": 0.0001,
+        "use_physical_edge_bias": true,
+        "use_process_context": true
+      },
+      "uncertainty": {"mondrian_bins": 2}
+    },
+    "gaussian_nll_instead_of_cqr": {
+      "model": {"hardness_uncertainty_mode": "gaussian_nll"}
+    },
+    "no_physical_edge_bias": {
+      "model": {"use_physical_edge_bias": false}
+    },
+    "no_process_context": {
+      "model": {"use_process_context": false}
+    },
+    "no_disentangle_regularizer": {
+      "model": {"disentangle_weight": 0.0}
+    },
+    "hardness_only": {
+      "training": {
+        "task_loss_weights": {
+          "hardness": 1.0,
+          "P_glass": 0.0,
+          "Tg": 0.0,
+          "Tx": 0.0,
+          "Tl": 0.0,
+          "Delta_Tx": 0.0,
+          "Dc": 0.0,
+          "E": 0.0,
+          "rho": 0.0,
+          "composition": 0.5
+        }
+      }
+    },
+    "no_family_frequency_weighting": {
+      "data": {"family_frequency_weighting": false}
+    },
+    "global_instead_of_mondrian_conformal": {
+      "uncertainty": {"mondrian_bins": 1}
+    },
+    "no_gfa_consistency": {
+      "training": {"gfa_consistency_weight": 0.0}
+    }
+  }
+}

@@ -1,0 +1,326 @@
+"""Serializable configuration shared by the VIBANN pipeline."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+import json
+
+
+@dataclass(frozen=True)
+class DataConfig:
+    load_column: str = "Load"
+    target_column: str = "HV"
+    glass_probability_column: str = "P_glass"
+    tg_column: str = "Tg"
+    tx_column: str = "Tx"
+    tl_column: str = "Tl"
+    delta_tx_column: str = "Delta_Tx"
+    critical_diameter_column: str = "Dc"
+    elastic_modulus_column: str = "E"
+    density_column: str = "rho"
+    element_columns: tuple[str, ...] | None = None
+    metadata_columns: tuple[str, ...] = (
+        "sample_id", "composition_id", "source_id", "doi", "reference", "year", "units", "notes"
+    )
+    source_column: str = "source_id"
+    group_by_source: bool = True
+    split_protocol: str = "composition_source"
+    holdout_family: tuple[str, ...] = ()
+    holdout_base_element: str | None = None
+    base_element_min_fraction: float = 0.35
+    holdout_process_column: str | None = None
+    holdout_process_value: str | None = None
+    temporal_column: str = "year"
+    temporal_cutoff: int | None = None
+    column_units: dict[str, str] = field(default_factory=dict)
+    minimum_task_labels: int = 2
+    delta_tx_consistency_tolerance: float = 5.0
+    process_numeric_columns: tuple[str, ...] = ("D_cast", "R_cool", "T_anneal", "t_anneal")
+    process_categorical_columns: tuple[str, ...] = ("synthesis_method", "sample_type")
+    test_fraction: float = 0.20
+    calibration_fraction: float = 0.20
+    validation_fraction: float = 0.20
+    split_candidates: int = 128
+    composition_round_decimals: int = 5
+    max_tokens: int | None = None
+    descriptor_path: str | None = None
+    descriptor_element_column: str = "element"
+    mixing_enthalpy_path: str | None = None
+    mixing_enthalpy_element_i_column: str = "element_i"
+    mixing_enthalpy_element_j_column: str = "element_j"
+    mixing_enthalpy_value_column: str = "mixing_enthalpy"
+    require_complete_mixing_enthalpy: bool = True
+    descriptor_columns: tuple[str, ...] = (
+        "atomic_radius",
+        "metallic_radius",
+        "electronegativity",
+        "valence_electrons",
+        "vec",
+        "melting_point",
+        "cohesive_energy",
+        "elastic_modulus",
+        "density",
+        "electron_affinity",
+        "period",
+        "group",
+    )
+    family_frequency_weighting: bool = True
+    family_weight_overrides: dict[str, float] = field(default_factory=dict)
+    weight_min: float = 0.25
+    weight_max: float = 4.0
+    seed: int = 1
+
+
+@dataclass(frozen=True)
+class ModelConfig:
+    chemical_latent_dim: int = 16
+    context_latent_dim: int = 4
+    dropout_rate: float = 0.33
+    token_dim: int = 128
+    transformer_heads: int = 4
+    transformer_layers: int = 2
+    transformer_ff_dim: int = 256
+    edge_bias_hidden_dim: int = 64
+    global_hidden_dim: int = 64
+    categorical_embedding_dim: int = 12
+    mat2vec_path: str | None = None
+    element_embedding_trainable: bool = True
+    decoder_active_elements: int | None = None  # legacy alias for decoder_max_elements
+    decoder_min_elements: int = 1
+    decoder_max_elements: int = 8
+    decoder_presence_threshold: float = 0.50
+    decoder_sparsity_weight: float = 1.0e-3
+    decoder_gumbel_temperature: float = 0.67
+    chemical_beta_initial: float = 1.0e-3
+    context_beta_initial: float = 1.0e-3
+    chemical_target_kl_per_dim: float = 0.15
+    context_target_kl_per_dim: float = 0.10
+    beta_adjustment_factor: float = 1.05
+    hardness_exponent_min: float = 0.01
+    hardness_exponent_max: float = 1.50
+    hardness_uncertainty_mode: str = "cqr"
+    hardness_quantiles: tuple[float, ...] = (0.05, 0.10, 0.50, 0.90, 0.95)
+    continuous_aleatoric_tasks: tuple[str, ...] = ("Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho")
+    disentangle_weight: float = 0.0
+    use_physical_edge_bias: bool = True
+    use_process_context: bool = True
+
+
+@dataclass(frozen=True)
+class TrainingConfig:
+    epochs: int = 1000
+    batch_size: int = 16
+    learning_rate: float = 1.0e-4
+    early_stopping_patience: int = 100
+    seeds: tuple[int, ...] = tuple(range(1, 6))
+    verbose: int = 1
+    hardness_tail_quantile: float = 0.80
+    hardness_tail_alpha: float = 1.0
+    hardness_tail_loss_weight: float = 1.0
+    quantile_loss_weight: float = 1.0
+    gfa_consistency_weight: float = 0.001
+    gfa_target_correlation: float = 0.10
+    task_loss_weights: dict[str, float] = field(
+        default_factory=lambda: {
+            "hardness": 1.0,
+            "P_glass": 0.5,
+            "Tg": 0.25,
+            "Tx": 0.25,
+            "Tl": 0.25,
+            "Delta_Tx": 0.25,
+            "Dc": 0.5,
+            "E": 0.25,
+            "rho": 0.25,
+            "composition": 0.5,
+        }
+    )
+
+
+@dataclass(frozen=True)
+class UncertaintyConfig:
+    evaluation_passes: int = 100
+    calibration_passes: int = 300
+    alpha: float = 0.10
+    lcb_z: float = 1.645
+    sigma_epsilon: float = 1.0e-6
+    minimum_calibration_labels: int = 20
+    minimum_calibration_positives: int = 5
+    minimum_calibration_negatives: int = 5
+    probability_calibration: str = "isotonic"
+    probability_lower_bound_bins: int = 5
+    mondrian_bins: int = 2
+    minimum_mondrian_bin_labels: int = 20
+
+
+@dataclass(frozen=True)
+class DesignConfig:
+    design_load: float = 0.5
+    process_conditions: dict[str, float | str] = field(default_factory=dict)
+    gmm_components: tuple[int, ...] = (1, 2, 3, 4, 5, 6)
+    support_quantile: float = 0.10
+    novelty_quantile: float = 0.80
+    uncertainty_quantile: float = 0.80
+    uncertainty_multiplier: float = 2.5
+    peak_mean_quantile: float = 0.98
+    peak_lcb_quantile: float = 0.85
+    proposal_count: int = 20_000
+    candidate_count: int = 200
+    gradient_steps: int = 1000
+    gradient_learning_rate: float = 1.0e-4
+    seed: int = 1
+    objective_weights: dict[str, float] = field(
+        default_factory=lambda: {"hardness": 1.0, "P_glass": 1.0, "Delta_Tx": 0.5, "Dc": 1.0}
+    )
+    objective_directions: dict[str, str] = field(
+        default_factory=lambda: {"hardness": "maximize", "P_glass": "maximize", "Delta_Tx": "maximize", "Dc": "maximize"}
+    )
+    minimum_constraints: dict[str, float] = field(default_factory=dict)
+    require_calibrated_objectives: bool = True
+    pareto_epsilon: float = 1.0e-9
+
+
+@dataclass(frozen=True)
+class ExperimentConfig:
+    data: DataConfig = field(default_factory=DataConfig)
+    model: ModelConfig = field(default_factory=ModelConfig)
+    training: TrainingConfig = field(default_factory=TrainingConfig)
+    uncertainty: UncertaintyConfig = field(default_factory=UncertaintyConfig)
+    design: DesignConfig = field(default_factory=DesignConfig)
+
+    def validate(self) -> "ExperimentConfig":
+        errors: list[str] = []
+        if not 0.0 < self.data.test_fraction < 1.0:
+            errors.append("data.test_fraction must be in (0, 1)")
+        for name in ("calibration_fraction", "validation_fraction"):
+            if not 0.0 < getattr(self.data, name) < 1.0:
+                errors.append(f"data.{name} must be in (0, 1)")
+        if self.data.max_tokens is not None and self.data.max_tokens < 1:
+            errors.append("data.max_tokens must be positive")
+        if self.data.minimum_task_labels < 1 or self.data.delta_tx_consistency_tolerance < 0.0:
+            errors.append("task label minimum must be positive and Delta_Tx tolerance non-negative")
+        split_protocols = {
+            "composition_source", "leave_family_out", "leave_base_element_out",
+            "leave_process_out", "temporal",
+        }
+        if self.data.split_protocol not in split_protocols:
+            errors.append(f"data.split_protocol must be one of {sorted(split_protocols)}")
+        if not 0.0 < self.data.base_element_min_fraction <= 1.0:
+            errors.append("data.base_element_min_fraction must be in (0, 1]")
+        if any(value <= 0.0 for value in self.data.family_weight_overrides.values()):
+            errors.append("data.family_weight_overrides values must be positive")
+        if self.model.token_dim % self.model.transformer_heads != 0:
+            errors.append("model.token_dim must be divisible by model.transformer_heads")
+        if not 0.0 <= self.model.dropout_rate < 1.0:
+            errors.append("model.dropout_rate must be in [0, 1)")
+        if not 1 <= self.model.decoder_min_elements <= self.model.decoder_max_elements:
+            errors.append("decoder element limits must satisfy 1 <= min <= max")
+        if (
+            self.model.decoder_active_elements is not None
+            and self.model.decoder_active_elements < self.model.decoder_min_elements
+        ):
+            errors.append("legacy decoder_active_elements cannot be below decoder_min_elements")
+        if not 0.0 < self.model.decoder_presence_threshold < 1.0:
+            errors.append("model.decoder_presence_threshold must be in (0, 1)")
+        if self.model.decoder_gumbel_temperature <= 0.0:
+            errors.append("model.decoder_gumbel_temperature must be positive")
+        if not 0.0 < self.model.hardness_exponent_min < self.model.hardness_exponent_max:
+            errors.append("hardness exponents must satisfy 0 < min < max")
+        if self.model.hardness_uncertainty_mode not in {"gaussian_nll", "cqr"}:
+            errors.append("model.hardness_uncertainty_mode must be gaussian_nll or cqr")
+        quantiles = self.model.hardness_quantiles
+        if tuple(sorted(set(quantiles))) != quantiles or 0.50 not in quantiles:
+            errors.append("model.hardness_quantiles must be unique, sorted, and contain 0.50")
+        if any(not 0.0 < value < 1.0 for value in quantiles):
+            errors.append("all hardness quantiles must be in (0, 1)")
+        if self.model.disentangle_weight < 0.0:
+            errors.append("model.disentangle_weight must be non-negative")
+        allowed_aleatoric = {"Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho"}
+        if not set(self.model.continuous_aleatoric_tasks).issubset(allowed_aleatoric):
+            errors.append("model.continuous_aleatoric_tasks contains an unsupported task")
+        expected_tasks = {
+            "hardness", "P_glass", "Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho", "composition"
+        }
+        if set(self.training.task_loss_weights) != expected_tasks:
+            errors.append("training.task_loss_weights must contain exactly all model tasks")
+        if any((not isinstance(value, (int, float))) or value < 0 for value in self.training.task_loss_weights.values()):
+            errors.append("all task loss weights must be non-negative numbers")
+        if self.training.epochs < 1 or self.training.batch_size < 1 or self.training.learning_rate <= 0.0:
+            errors.append("training epochs, batch size, and learning rate must be positive")
+        if self.training.gfa_consistency_weight < 0.0:
+            errors.append("training.gfa_consistency_weight must be non-negative")
+        if not -1.0 <= self.training.gfa_target_correlation <= 1.0:
+            errors.append("training.gfa_target_correlation must be in [-1, 1]")
+        if len(self.training.seeds) < 2 or len(set(self.training.seeds)) != len(self.training.seeds):
+            errors.append("training.seeds must contain at least two unique values")
+        if not 0.0 < self.uncertainty.alpha < 1.0:
+            errors.append("uncertainty.alpha must be in (0, 1)")
+        if self.model.hardness_uncertainty_mode == "cqr":
+            required = (self.uncertainty.alpha / 2.0, 1.0 - self.uncertainty.alpha / 2.0)
+            if any(not any(abs(value - candidate) < 1.0e-8 for candidate in quantiles) for value in required):
+                errors.append("CQR hardness quantiles must contain alpha/2 and 1-alpha/2")
+        if self.uncertainty.probability_calibration not in {"isotonic", "platt"}:
+            errors.append("uncertainty.probability_calibration must be isotonic or platt")
+        if self.uncertainty.minimum_calibration_labels < 2:
+            errors.append("uncertainty.minimum_calibration_labels must be at least 2")
+        if self.uncertainty.mondrian_bins < 1:
+            errors.append("uncertainty.mondrian_bins must be positive")
+        if self.uncertainty.probability_lower_bound_bins < 2:
+            errors.append("uncertainty.probability_lower_bound_bins must be at least 2")
+        if self.design.design_load <= 0.0:
+            errors.append("design.design_load must be positive")
+        if set(self.design.objective_weights) != set(self.design.objective_directions):
+            errors.append("design objective weights and directions must have identical keys")
+        allowed_objectives = {"hardness", "P_glass", "Delta_Tx", "Dc"}
+        if not set(self.design.objective_weights).issubset(allowed_objectives):
+            errors.append("design objectives must be hardness, P_glass, Delta_Tx, or Dc")
+        if any(value < 0.0 for value in self.design.objective_weights.values()):
+            errors.append("design objective weights must be non-negative")
+        if any(value not in {"maximize", "minimize"} for value in self.design.objective_directions.values()):
+            errors.append("design objective directions must be maximize or minimize")
+        if errors:
+            raise ValueError("Invalid experiment configuration:\n- " + "\n- ".join(errors))
+        return self
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    def save(self, path: str | Path) -> None:
+        output = Path(path)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
+
+    @classmethod
+    def load(cls, path: str | Path) -> "ExperimentConfig":
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        data = dict(raw.get("data", {}))
+        if "descriptor_columns" in data:
+            data["descriptor_columns"] = tuple(data["descriptor_columns"])
+        if "process_numeric_columns" in data:
+            data["process_numeric_columns"] = tuple(data["process_numeric_columns"])
+        if "process_categorical_columns" in data:
+            data["process_categorical_columns"] = tuple(data["process_categorical_columns"])
+        if "element_columns" in data and data["element_columns"] is not None:
+            data["element_columns"] = tuple(data["element_columns"])
+        if "metadata_columns" in data:
+            data["metadata_columns"] = tuple(data["metadata_columns"])
+        if "holdout_family" in data:
+            data["holdout_family"] = tuple(data["holdout_family"])
+        training = dict(raw.get("training", {}))
+        if "seeds" in training:
+            training["seeds"] = tuple(training["seeds"])
+        design = dict(raw.get("design", {}))
+        if "gmm_components" in design:
+            design["gmm_components"] = tuple(design["gmm_components"])
+        model = dict(raw.get("model", {}))
+        for key in ("hardness_quantiles", "continuous_aleatoric_tasks"):
+            if key in model:
+                model[key] = tuple(model[key])
+        return cls(
+            data=DataConfig(**data),
+            model=ModelConfig(**model),
+            training=TrainingConfig(**training),
+            uncertainty=UncertaintyConfig(**raw.get("uncertainty", {})),
+            design=DesignConfig(**design),
+        ).validate()

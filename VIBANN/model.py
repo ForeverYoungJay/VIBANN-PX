@@ -271,8 +271,6 @@ class HeteroscedasticVIBANN(keras.Model):
             if hardness_weights is not None:
                 hardness_weights = tf.cast(tf.reshape(hardness_weights, (-1, 1)), mean.dtype)
             for quantile in getattr(self, "_hardness_quantiles", ()):
-                if abs(float(quantile) - 0.5) < 1.0e-8:
-                    continue
                 prediction = y_pred[f"hardness_q{int(round(100 * quantile)):02d}"]
                 error = target - prediction
                 q = tf.cast(quantile, mean.dtype)
@@ -851,15 +849,22 @@ def build_vibann(
     hardness_hidden = _dense_block(predictor_latent, 64, config.dropout_rate, "hardness_1")
     auxiliary_outputs: dict[str, tf.Tensor] = {}
     if config.hardness_uncertainty_mode == "cqr":
+        # The tail-aware point estimator and the conditional quantiles are
+        # deliberately separate heads. This keeps q50 a true pinball-trained
+        # median while allowing the reported point prediction to target the
+        # high-hardness tail without conflating the two estimands.
+        hardness, hardness_parameters = HardnessCurveLayer(
+            task_means["hardness"], task_scales["hardness"], config.hardness_exponent_min,
+            config.hardness_exponent_max, name="hardness",
+        )(hardness_hidden, load_raw)
         quantile_result = HardnessQuantileCurveLayer(
             task_means["hardness"], task_scales["hardness"], config.hardness_quantiles,
-            config.hardness_exponent_min, config.hardness_exponent_max, name="hardness",
+            config.hardness_exponent_min, config.hardness_exponent_max, name="hardness_quantiles",
         )(hardness_hidden, load_raw)
-        hardness_parameters = quantile_result[-1]
+        quantile_parameters = quantile_result[-1]
         quantile_outputs = quantile_result[:-1]
         for quantile, output in zip(config.hardness_quantiles, quantile_outputs):
             auxiliary_outputs[f"hardness_q{int(round(100 * quantile)):02d}"] = output
-        hardness = auxiliary_outputs["hardness_q50"]
     else:
         hardness, hardness_parameters = HardnessCurveLayer(
             task_means["hardness"], task_scales["hardness"], config.hardness_exponent_min,
@@ -925,6 +930,8 @@ def build_vibann(
     model._vibann_attention_weights = attention_weights
     model._vibann_pair_attention_weights = pair_attention_weights
     model._vibann_hardness_parameters = hardness_parameters
+    if config.hardness_uncertainty_mode == "cqr":
+        model._vibann_hardness_quantile_parameters = quantile_parameters
     model._hardness_uncertainty_mode = config.hardness_uncertainty_mode
     model._hardness_quantiles = config.hardness_quantiles
     model._continuous_aleatoric_tasks = config.continuous_aleatoric_tasks

@@ -186,6 +186,9 @@ dispersion 向两侧展宽，再由 CQR conformal correction 校正最终覆盖�
 连续任务按任务独立做 normalized-residual conformal。`P_glass` 单独使用
 isotonic/Platt，报告 ECE 和 Brier，且硬约束使用分箱 Wilson 单侧下界。校准标签或
 正负类样本不足时显式标记 `unavailable`，该任务不得进入 robust Pareto。
+`P_glass` 若要用于反向设计，calibration partition 中必须是二值 0/1 标签，且默认
+至少有 20 个标签、5 个正例和 5 个负例。首轮数据不满足时，保持这些门槛并把
+`design.objective_weights.P_glass` 设为 0，同时移除 P_glass 硬约束；不会静默使用未校准概率。
 
 ## 多目标反向设计
 
@@ -273,10 +276,12 @@ uv run python -m VIBANN.cli inverse-design --data data/H_v_dataset.csv \
 uv run python scripts/run_ablations.py --data data/H_v_dataset.csv --output outputs/ablations
 ```
 
-可先加 `--dry-run` 只生成 resolved config。当前矩阵包含 CQR/Gaussian × global/Mondrian
+可先加 `--dry-run` 只生成 resolved config。默认 CQR 中，`hardness` 是 tail-aware 点估计头，
+`hardness_q50` 是独立的 pinball(0.5) 条件中位数头；两者不再共用同一个损失。
+当前矩阵包含 CQR/Gaussian × global/Mondrian
 的双因子组合、无物理边、
 无 process context、无 disentangle、单任务、无 family-frequency weighting 和
-global/Mondrian conformal 消融。
+global/Mondrian conformal、无 tail-aware hardness loss 消融。
 
 外推评估使用独立运行器：
 

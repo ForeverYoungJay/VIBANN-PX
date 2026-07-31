@@ -220,16 +220,18 @@ def train_once(data: PreparedData, config: ExperimentConfig, seed: int) -> Train
     model._gfa_consistency_weight = config.training.gfa_consistency_weight
     model._gfa_target_correlation = config.training.gfa_target_correlation
     model._gfa_min_joint_labels = config.training.gfa_min_joint_labels
-    if config.model.hardness_uncertainty_mode == "cqr":
-        # q50 is a conditional median. Upper/lower tails are handled by their
-        # own pinball heads rather than by an MSE-biased point objective.
-        hardness_loss = keras.losses.MeanAbsoluteError()
-    else:
+    if config.training.use_tail_aware_hardness_loss:
         hardness_loss = TailAwareHardnessLoss(
             tail_threshold=_tail_threshold_scaled(data, config.training.hardness_tail_quantile),
             alpha=config.training.hardness_tail_alpha,
             tail_loss_weight=config.training.hardness_tail_loss_weight,
         )
+    elif config.model.hardness_uncertainty_mode == "cqr":
+        # This ablation makes q50 a conventional conditional-median point head.
+        hardness_loss = keras.losses.MeanAbsoluteError()
+    else:
+        # compute_loss replaces this MSE with Gaussian NLL below.
+        hardness_loss = keras.losses.MeanSquaredError()
     loss_weights = dict(config.training.task_loss_weights)
     for task in data.task_means:
         if task not in data.active_tasks:

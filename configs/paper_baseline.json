@@ -100,6 +100,7 @@
     "early_stopping_patience": 100,
     "seeds": [1, 2, 3, 4, 5],
     "verbose": 1,
+    "use_tail_aware_hardness_loss": true,
     "hardness_tail_quantile": 0.8,
     "hardness_tail_alpha": 1.0,
     "hardness_tail_loss_weight": 1.0,

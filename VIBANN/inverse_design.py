@@ -410,9 +410,16 @@ def sample_candidates(
         ):
             unavailable.append("P_glass")
     if unavailable and design.require_calibrated_objectives:
-        raise ValueError(
-            "Calibration sample-size gate rejected design objectives: " + ", ".join(sorted(set(unavailable)))
+        message = "Calibration sample-size gate rejected design objectives: " + ", ".join(
+            sorted(set(unavailable))
         )
+        if "P_glass" in unavailable:
+            message += (
+                ". P_glass requires the configured minimum number of binary 0/1 labels, "
+                "positives, and negatives in the calibration partition. If those data are "
+                "not yet available, set its objective weight to 0 and remove its constraint."
+            )
+        raise ValueError(message)
     missing_objectives = [name for name in objective_names if robust_columns.get(name) not in table]
     if missing_objectives and design.require_calibrated_objectives:
         raise ValueError(
@@ -491,7 +498,15 @@ def refine_latents(
         or multitask_calibration.probability is None
         or multitask_calibration.probability.status != "available"
     ):
-        raise ValueError("Differentiable design requires available P_glass calibration.")
+        status = "missing"
+        if multitask_calibration is not None and multitask_calibration.probability is not None:
+            status = multitask_calibration.probability.status
+        raise ValueError(
+            "Differentiable design requires available P_glass calibration "
+            f"(status={status}). Provide at least the configured numbers of binary 0/1 "
+            "calibration labels, positives, and negatives; otherwise set the P_glass "
+            "objective weight to 0 and remove its minimum constraint for this run."
+        )
     for task in required_tasks.intersection({"Delta_Tx", "Dc"}):
         item = None if multitask_calibration is None else multitask_calibration.continuous.get(task)
         if item is None or item.status != "available":
@@ -589,12 +604,19 @@ def refine_latents(
                     )
 
                 for task in required_tasks.intersection({"Delta_Tx", "Dc"}):
+                    variance_name = f"{task}_log_variance"
+                    if not all(variance_name in output for output in outputs_for_objectives):
+                        raise ValueError(
+                            f"Differentiable design objective/constraint '{task}' requires "
+                            f"model output '{variance_name}'. Retrain with {task} included in "
+                            "model.continuous_aleatoric_tasks or remove it from the design objectives "
+                            "and constraints."
+                        )
                     task_samples = tf.stack([
                         tf.reshape(output[task], (-1,)) for output in outputs_for_objectives
                     ])
                     task_mean = tf.reduce_mean(task_samples, axis=0)
                     task_epistemic = tf.math.reduce_variance(task_samples, axis=0)
-                    variance_name = f"{task}_log_variance"
                     task_aleatoric = tf.reduce_mean(tf.stack([
                         tf.exp(tf.clip_by_value(
                             tf.reshape(output[variance_name], (-1,)), -12.0, 12.0
@@ -621,8 +643,14 @@ def refine_latents(
                     utility_columns.append(tf.cast(direction, standardized.dtype) * standardized)
                 utility_matrix = tf.stack(utility_columns, axis=1)
                 if design.refinement_scalarization == "random_chebyshev":
+                    observed_ideal = tf.reduce_max(utility_matrix, axis=0) + 0.10
                     if ideal_point is None:
-                        ideal_point = tf.stop_gradient(tf.reduce_max(utility_matrix, axis=0) + 0.10)
+                        ideal_point = tf.stop_gradient(observed_ideal)
+                    else:
+                        # Keep a monotone rolling reference so candidates that
+                        # improve beyond the step-0 ideal do not make a
+                        # Chebyshev gap negative and saturate another objective.
+                        ideal_point = tf.stop_gradient(tf.maximum(ideal_point, observed_ideal))
                     weighted_gap = refinement_weights_tf * (ideal_point[None, :] - utility_matrix)
                     scalarized = -tf.reduce_max(weighted_gap, axis=1)
                     scalarized += tf.cast(design.chebyshev_augmentation, utility_matrix.dtype) * tf.reduce_sum(

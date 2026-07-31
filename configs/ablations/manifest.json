@@ -50,6 +50,9 @@
     },
     "no_gfa_consistency": {
       "training": {"gfa_consistency_weight": 0.0}
+    },
+    "no_tail_aware_hardness_loss": {
+      "training": {"use_tail_aware_hardness_loss": false}
     }
   }
 }

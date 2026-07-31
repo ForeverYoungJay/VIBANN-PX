@@ -116,6 +116,7 @@ class TrainingConfig:
     early_stopping_patience: int = 100
     seeds: tuple[int, ...] = tuple(range(1, 6))
     verbose: int = 1
+    use_tail_aware_hardness_loss: bool = True
     hardness_tail_quantile: float = 0.80
     hardness_tail_alpha: float = 1.0
     hardness_tail_loss_weight: float = 1.0
@@ -254,8 +255,14 @@ class ExperimentConfig:
             errors.append("all task loss weights must be non-negative numbers")
         if self.training.epochs < 1 or self.training.batch_size < 1 or self.training.learning_rate <= 0.0:
             errors.append("training epochs, batch size, and learning rate must be positive")
+        if not isinstance(self.training.use_tail_aware_hardness_loss, bool):
+            errors.append("training.use_tail_aware_hardness_loss must be boolean")
         if self.training.gfa_consistency_weight < 0.0:
             errors.append("training.gfa_consistency_weight must be non-negative")
+        if not 0.0 < self.training.hardness_tail_quantile < 1.0:
+            errors.append("training.hardness_tail_quantile must be in (0, 1)")
+        if self.training.hardness_tail_alpha < 0.0 or self.training.hardness_tail_loss_weight < 0.0:
+            errors.append("hardness tail alpha and loss weight must be non-negative")
         if not -1.0 <= self.training.gfa_target_correlation <= 1.0:
             errors.append("training.gfa_target_correlation must be in [-1, 1]")
         if self.training.gfa_min_joint_labels < 2:
@@ -297,6 +304,17 @@ class ExperimentConfig:
             errors.append("at least one design objective weight must be positive")
         if any(value not in {"maximize", "minimize"} for value in self.design.objective_directions.values()):
             errors.append("design objective directions must be maximize or minimize")
+        design_tasks = {
+            task for task, weight in self.design.objective_weights.items() if weight > 0.0
+        }.union(self.design.minimum_constraints)
+        missing_aleatoric = design_tasks.intersection({"Delta_Tx", "Dc"}).difference(
+            self.model.continuous_aleatoric_tasks
+        )
+        if missing_aleatoric:
+            errors.append(
+                "inverse-design continuous objectives/constraints require aleatoric heads: "
+                + ", ".join(sorted(missing_aleatoric))
+            )
         if errors:
             raise ValueError("Invalid experiment configuration:\n- " + "\n- ".join(errors))
         return self

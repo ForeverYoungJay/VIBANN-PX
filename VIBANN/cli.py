@@ -36,7 +36,7 @@ from .training import load_ensemble_models, save_ensemble_artifacts, train_ensem
 from .uncertainty import (
     PredictiveDistribution, calibrate_multitask, calibrate_uncertainty,
     ensemble_predict, load_multitask_calibration, load_uncertainty_calibration,
-    mc_predict, predict_partition,
+    mc_predict, predict_output_samples, predict_partition,
 )
 
 
@@ -47,13 +47,13 @@ def _parser() -> argparse.ArgumentParser:
     inspect.add_argument("--data", required=True, type=Path)
     inspect.add_argument("--config", type=Path)
     train = subcommands.add_parser(
-        "train", help="Train a deep ensemble, conformally calibrate it, and evaluate the held-out test set."
+        "train", help="Train the configured uncertainty backend, calibrate it, and evaluate the test set."
     )
     train.add_argument("--data", required=True, type=Path)
     train.add_argument("--output", required=True, type=Path)
     train.add_argument("--config", type=Path)
     train.add_argument(
-        "--seed", type=int, help="Optional first seed; generates K consecutive independent ensemble seeds."
+        "--seed", type=int, help="Optional first seed; preserves the configured backend member count."
     )
     predict = subcommands.add_parser("predict", help="Predict properties for new compositions.")
     predict.add_argument("--data", required=True, type=Path)
@@ -119,7 +119,12 @@ def _predict_command(args: argparse.Namespace) -> int:
     saved_multitask = (
         load_multitask_calibration(args.model) if multitask_calibration_path.is_file() else None
     )
-    member_outputs = [model.predict(inputs, verbose=0) for model in models]
+    member_outputs = predict_output_samples(
+        models,
+        inputs,
+        config.uncertainty.evaluation_passes,
+        config.training.seeds[0],
+    )
     for task in ("P_glass", "Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho"):
         if task not in artifacts.active_tasks:
             table[task] = np.nan
@@ -172,7 +177,9 @@ def _inverse_design_command(args: argparse.Namespace) -> int:
             f"Inverse design requires usable hardness calibration; status={calibration.status}, "
             f"n={calibration.sample_count}."
         )
-    multitask_calibration = calibrate_multitask(models, data, config.uncertainty)
+    multitask_calibration = calibrate_multitask(
+        models, data, config.uncertainty, config.training.seeds[0]
+    )
     space = build_design_space(models, data, config.design)
     thresholds = calibrate_design_thresholds(
         models, space, data, calibration, config.design, config.uncertainty
@@ -289,7 +296,7 @@ def main(argv: list[str] | None = None) -> int:
     calibration, _ = calibrate_uncertainty(
         result.models, data.calibration, data.hardness_mean, data.hardness_scale, config.uncertainty, seed
     )
-    multitask_calibration = calibrate_multitask(result.models, data, config.uncertainty)
+    multitask_calibration = calibrate_multitask(result.models, data, config.uncertainty, seed)
     distribution = predict_partition(
         result.models, data.test, data.hardness_mean, data.hardness_scale, config.uncertainty, seed
     )
@@ -325,14 +332,36 @@ def main(argv: list[str] | None = None) -> int:
         "hardness_calibration_status": calibration.status,
         "hardness_calibration_n": calibration.sample_count,
         "hardness_point_estimator": (
-            "conditional_median_q50"
+            "tail_aware_gate_between_q50_and_upper_quantile"
             if config.model.hardness_uncertainty_mode == "cqr"
             else "conditional_mean"
         ),
+        "hardness_point_upper_quantile": (
+            config.model.hardness_point_upper_quantile
+            if config.model.hardness_uncertainty_mode == "cqr"
+            else None
+        ),
         "hardness_primary_point_metric": (
-            "mae" if config.model.hardness_uncertainty_mode == "cqr" else "rmse"
+            "rmse_with_upper_tail_mae_diagnostics"
+            if config.model.hardness_uncertainty_mode == "cqr"
+            else "rmse"
         ),
         "uncertainty_kind": distribution.uncertainty_kind,
+        "uncertainty_backend": config.uncertainty.backend,
+        "trained_member_count": len(result.models),
+        "stochastic_evaluation_passes": (
+            config.uncertainty.evaluation_passes
+            if config.uncertainty.backend == "mc_dropout"
+            else 1
+        ),
+        "parameters_per_member": int(result.models[0].count_params()),
+        "trainable_parameters_per_member": int(sum(
+            np.prod(variable.shape) for variable in result.models[0].trainable_weights
+        )),
+        "composition_encoder": config.model.composition_encoder,
+        "latent_type": "vib" if config.model.use_vib else "deterministic",
+        "latent_factorization": "factorized" if config.model.factorized_latent else "single",
+        "decoder_type": config.model.decoder_type,
         "cqr_ensemble_aggregation": (
             "vincentized_quantiles_plus_epistemic_expansion"
             if config.model.hardness_uncertainty_mode == "cqr"
@@ -345,9 +374,12 @@ def main(argv: list[str] | None = None) -> int:
     ).to_csv(
         output / "test_predictions.csv", index=False
     )
-    member_predictions = [
-        member.predict(partition_model_inputs(data.test), verbose=0) for member in result.models
-    ]
+    member_predictions = predict_output_samples(
+        result.models,
+        partition_model_inputs(data.test),
+        config.uncertainty.evaluation_passes,
+        seed + 100_000,
+    )
     multitask_predictions = {
         task: np.mean(
             [np.asarray(prediction[task], dtype=np.float32) for prediction in member_predictions], axis=0

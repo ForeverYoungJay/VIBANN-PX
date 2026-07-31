@@ -16,6 +16,7 @@ from .data import PreparedData, composition_model_inputs, make_design_global_sta
 from .model import make_decoder, make_latent_encoder, set_mc_dropout
 from .uncertainty import (
     MultitaskCalibration, PredictiveDistribution, UncertaintyCalibration, ensemble_predict, mc_predict,
+    predict_output_samples,
 )
 
 
@@ -303,7 +304,8 @@ def sample_candidates(
     latent = latent.astype(np.float32)
     set_mc_dropout(space.decoder, False)
     composition = space.decoder.predict(latent, batch_size=512, verbose=0).astype(np.float32)
-    # The two-stage decoder returns an exactly sparse simplex during inference.
+    # Both decoder ablations return a valid simplex; sparse mode additionally
+    # has exact zeros while the softmax baseline remains dense.
     if np.any(composition < -1.0e-6) or not np.allclose(composition.sum(axis=1), 1.0, atol=1.0e-5):
         raise RuntimeError("Decoder did not produce simplex-constrained compositions.")
     rounded = np.round(composition, 5)
@@ -351,10 +353,12 @@ def sample_candidates(
         table["aleatoric_sigma_HV"] = np.sqrt(distribution.aleatoric_variance)
     if distribution.epistemic_variance is not None:
         table["epistemic_sigma_HV"] = np.sqrt(distribution.epistemic_variance)
-    members = _members(model)
-    for member in members:
-        set_mc_dropout(member, False)
-    member_outputs = [member.predict(candidate_inputs, batch_size=512, verbose=0) for member in members]
+    member_outputs = predict_output_samples(
+        _members(model),
+        candidate_inputs,
+        uncertainty.evaluation_passes,
+        design.seed + 200_000,
+    )
     for task in ("P_glass", "Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho"):
         if task not in data.active_tasks:
             table[task] = np.nan
@@ -722,8 +726,12 @@ def evaluate_compositions(
         }
     )
     table[f"{distribution.uncertainty_kind}_sigma_HV"] = distribution.standard_deviation
-    members = _members(model)
-    outputs = [member.predict(inputs, batch_size=512, verbose=0) for member in members]
+    outputs = predict_output_samples(
+        _members(model),
+        inputs,
+        uncertainty.evaluation_passes,
+        design.seed + 950_000,
+    )
     for task in ("P_glass", "Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho"):
         if task not in data.active_tasks:
             table[task] = np.nan

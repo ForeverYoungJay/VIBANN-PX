@@ -216,6 +216,37 @@ def load_multitask_calibration(path: str | Path) -> MultitaskCalibration:
     return MultitaskCalibration(continuous, probability)
 
 
+def predict_output_samples(
+    models: keras.Model | list[keras.Model] | tuple[keras.Model, ...],
+    inputs: dict[str, np.ndarray],
+    mc_passes: int,
+    seed: int,
+    batch_size: int = 512,
+) -> list[dict[str, np.ndarray]]:
+    """Return aligned deterministic ensemble members or MC-dropout forward samples."""
+    members = tuple(models) if isinstance(models, (list, tuple)) else (models,)
+    if len(members) > 1:
+        for member in members:
+            set_mc_dropout(member, False)
+        return [member.predict(inputs, batch_size=batch_size, verbose=0) for member in members]
+    if mc_passes < 2:
+        raise ValueError("MC-dropout output sampling requires at least two passes.")
+    model = members[0]
+    if set_mc_dropout(model, True) == 0:
+        raise RuntimeError("The model contains no MCDropout layers.")
+    outputs: list[dict[str, np.ndarray]] = []
+    try:
+        for pass_index in range(mc_passes):
+            tf.keras.utils.set_random_seed(seed + pass_index)
+            output = model.predict(inputs, batch_size=batch_size, verbose=0)
+            if not isinstance(output, dict):
+                raise TypeError("VIBANN model output must be a dictionary.")
+            outputs.append(output)
+    finally:
+        set_mc_dropout(model, False)
+    return outputs
+
+
 def _hardness_outputs(output: object) -> tuple[tf.Tensor, tf.Tensor]:
     if not isinstance(output, dict):
         raise TypeError("A heteroscedastic model must return a dictionary of outputs.")
@@ -461,14 +492,15 @@ def calibrate_uncertainty(
     seed: int = 1,
 ) -> tuple[UncertaintyCalibration, PredictiveDistribution]:
     """Calibrate predictive scale using only reserved calibration observations."""
-    if isinstance(model, (list, tuple)):
+    members = tuple(model) if isinstance(model, (list, tuple)) else (model,)
+    if len(members) > 1:
         distribution = ensemble_predict(
-            model, partition_model_inputs(calibration), hardness_mean, hardness_scale, alpha=config.alpha,
+            members, partition_model_inputs(calibration), hardness_mean, hardness_scale, alpha=config.alpha,
             expand_cqr_with_epistemic=config.expand_cqr_with_epistemic,
         )
     else:
         distribution = mc_predict(
-            model, partition_model_inputs(calibration), hardness_mean, hardness_scale,
+            members[0], partition_model_inputs(calibration), hardness_mean, hardness_scale,
             config.calibration_passes, seed, alpha=config.alpha,
             expand_cqr_with_epistemic=config.expand_cqr_with_epistemic,
         )
@@ -522,10 +554,13 @@ def calibrate_multitask(
     models: list[keras.Model] | tuple[keras.Model, ...],
     data: PreparedData,
     config: UncertaintyConfig = UncertaintyConfig(),
+    seed: int = 1,
 ) -> MultitaskCalibration:
     """Fit task-appropriate calibration using only the reserved calibration split."""
     inputs = partition_model_inputs(data.calibration)
-    outputs = [model.predict(inputs, batch_size=512, verbose=0) for model in models]
+    outputs = predict_output_samples(
+        models, inputs, config.calibration_passes, seed=seed, batch_size=512
+    )
     continuous: dict[str, ContinuousTaskCalibration] = {}
     for task in ("Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho"):
         if task not in data.active_tasks:
@@ -630,13 +665,14 @@ def predict_partition(
     config: UncertaintyConfig = UncertaintyConfig(),
     seed: int = 1,
 ) -> PredictiveDistribution:
-    if isinstance(model, (list, tuple)):
+    members = tuple(model) if isinstance(model, (list, tuple)) else (model,)
+    if len(members) > 1:
         return ensemble_predict(
-            model, partition_model_inputs(partition), hardness_mean, hardness_scale, alpha=config.alpha,
+            members, partition_model_inputs(partition), hardness_mean, hardness_scale, alpha=config.alpha,
             expand_cqr_with_epistemic=config.expand_cqr_with_epistemic,
         )
     return mc_predict(
-        model, partition_model_inputs(partition), hardness_mean, hardness_scale,
+        members[0], partition_model_inputs(partition), hardness_mean, hardness_scale,
         config.evaluation_passes, seed, alpha=config.alpha,
         expand_cqr_with_epistemic=config.expand_cqr_with_epistemic,
     )

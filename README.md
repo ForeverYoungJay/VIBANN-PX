@@ -158,16 +158,18 @@ GFA consistency 正则；联合标注少于 `training.gfa_min_joint_labels=8` �
 context latent 为 4 维；默认目标 KL/dimension 分别为 0.15 和 0.10。成分 decoder 与
 context latent 没有计算图连接，因此改变载荷或制备条件不会改变重构成分。
 
-硬度不确定性模式互斥：`cqr` 使用非交叉分位曲线，q50 用 MAE 学习
-条件中位数，其他分位使用 pinball loss；
+硬度不确定性模式互斥：`cqr` 使用非交叉分位曲线，包括 q50 在内的所有分位
+均使用各自的 pinball loss；对外报告的 tail-aware 点估计由 q50–q95 门控另行学习。
 `gaussian_nll` 使用均值曲线与 log-variance。不会把 NLL 和 pinball 叠到同一个头上。
-因此 CQR 的主点预测指标是 MAE；RMSE/R² 仍作为辅助可比指标报告。
+点预测同时报告 RMSE/MAE/R² 及高硬度尾部子集指标。
 
 ## Deep ensemble、异方差头与 conformal calibration
 
 默认用 `training.seeds=[1,2,3,4,5]` 训练 5 个独立初始化的模型。连续辅助任务
 拥有各自的 aleatoric 头。CQR 与 Gaussian 都可按预测硬度分组做 Mondrian
 correction，因此 CQR/Gaussian 和 global/Mondrian 是可独立消融的两个因子。
+`uncertainty.backend=mc_dropout` 时配置中必须只有一个 seed，硬度和辅助任务均使用
+重复随机前向；`deep_ensemble` 则要求至少两个独立 seed，推理时关闭 MC dropout。
 Gaussian 模式下使用总方差：
 
 ```text
@@ -283,9 +285,14 @@ uv run python scripts/run_ablations.py --data data/H_v_dataset.csv --output outp
 tail-aware 损失只更新门控，不向 q50/q95 或共享表示回传，避免通过抬高或拉宽分位数带
 来降低点损失。上界由 `model.hardness_point_upper_quantile` 配置，且不得高于当前 CQR 区间上分位数。
 当前矩阵包含 CQR/Gaussian × global/Mondrian
-的双因子组合、无物理边、
+的双因子组合、element-token Transformer/MLP、VIB/deterministic latent、
+factorized/single latent、sparse-simplex/softmax decoder、deep-ensemble/MC-dropout、无物理边、
 无 process context、无 disentangle、单任务、无 family-frequency weighting 和
 global/Mondrian conformal、无 tail-aware hardness loss 消融。
+其中 single-latent 是预测消融；因为它将成分与工艺合并到一个 latent，不满足只在
+chemical latent 上反向设计的前提，因此 inverse-design 会明确拒绝该消融模型。
+每个运行的 `evaluation_context.json` 记录 encoder/latent/decoder/UQ 后端、成员数、MC passes
+以及每成员参数量，便于区分结构效果与模型容量/计算预算差异。
 
 外推评估使用独立运行器：
 

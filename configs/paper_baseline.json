@@ -61,6 +61,10 @@
     "seed": 1
   },
   "model": {
+    "composition_encoder": "element_transformer",
+    "use_vib": true,
+    "factorized_latent": true,
+    "decoder_type": "sparse_simplex",
     "chemical_latent_dim": 16,
     "context_latent_dim": 4,
     "dropout_rate": 0.33,
@@ -123,6 +127,7 @@
     }
   },
   "uncertainty": {
+    "backend": "deep_ensemble",
     "evaluation_passes": 100,
     "calibration_passes": 300,
     "alpha": 0.1,

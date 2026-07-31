@@ -253,18 +253,21 @@ def train_once(data: PreparedData, config: ExperimentConfig, seed: int) -> Train
         },
         loss_weights=loss_weights,
     )
-    chemical_beta = BetaController(
-        layer_name="vib_chemical",
-        trace_name="chemical",
-        target=config.model.chemical_target_kl_per_dim,
-        factor=config.model.beta_adjustment_factor,
-    )
-    context_beta = BetaController(
-        layer_name="vib_context",
-        trace_name="context",
-        target=config.model.context_target_kl_per_dim,
-        factor=config.model.beta_adjustment_factor,
-    )
+    beta_controllers: list[BetaController] = []
+    if config.model.use_vib:
+        beta_controllers.append(BetaController(
+            layer_name="vib_chemical",
+            trace_name="chemical" if config.model.factorized_latent else "single",
+            target=config.model.chemical_target_kl_per_dim,
+            factor=config.model.beta_adjustment_factor,
+        ))
+        if config.model.factorized_latent:
+            beta_controllers.append(BetaController(
+                layer_name="vib_context",
+                trace_name="context",
+                target=config.model.context_target_kl_per_dim,
+                factor=config.model.beta_adjustment_factor,
+            ))
     early_stopping = keras.callbacks.EarlyStopping(
         monitor="val_loss",
         mode="min",
@@ -278,25 +281,26 @@ def train_once(data: PreparedData, config: ExperimentConfig, seed: int) -> Train
         validation_data=(_inputs(data.validation), _targets(data.validation), _weights(data.validation)),
         epochs=config.training.epochs,
         batch_size=config.training.batch_size,
-        callbacks=[chemical_beta, context_beta, early_stopping],
+        callbacks=[*beta_controllers, early_stopping],
         verbose=config.training.verbose,
     )
     serializable_history = {key: [float(v) for v in values] for key, values in history.history.items()}
-    serializable_history["chemical_beta"] = chemical_beta.beta_trace
-    serializable_history["chemical_kl_per_dim"] = chemical_beta.kl_trace
-    serializable_history["context_beta"] = context_beta.beta_trace
-    serializable_history["context_kl_per_dim"] = context_beta.kl_trace
+    for controller in beta_controllers:
+        serializable_history[f"{controller.trace_name}_beta"] = controller.beta_trace
+        serializable_history[f"{controller.trace_name}_kl_per_dim"] = controller.kl_trace
     val_loss = np.asarray(serializable_history.get("val_loss", [np.inf]))
     return TrainingResult(model, serializable_history, seed, int(np.argmin(val_loss)) + 1)
 
 
 def train_ensemble(data: PreparedData, config: ExperimentConfig) -> EnsembleTrainingResult:
-    """Train independently initialized members using the configured K seeds."""
+    """Train the configured ensemble, or one member for MC-dropout inference."""
     seeds = tuple(config.training.seeds)
-    if len(seeds) < 2:
-        raise ValueError("Deep ensembles require at least two distinct seeds.")
     if len(set(seeds)) != len(seeds):
-        raise ValueError("Deep-ensemble seeds must be unique.")
+        raise ValueError("Training seeds must be unique.")
+    if config.uncertainty.backend == "deep_ensemble" and len(seeds) < 2:
+        raise ValueError("Deep ensembles require at least two distinct seeds.")
+    if config.uncertainty.backend == "mc_dropout" and len(seeds) != 1:
+        raise ValueError("MC-dropout training requires exactly one seed.")
     return EnsembleTrainingResult(tuple(train_once(data, config, seed) for seed in seeds))
 
 

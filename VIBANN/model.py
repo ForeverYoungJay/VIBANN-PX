@@ -88,6 +88,22 @@ class VIBLayer(keras.layers.Layer):
 
 
 @keras.utils.register_keras_serializable(package="VIBANN")
+class DeterministicLatent(keras.layers.Layer):
+    """Deterministic projection with the same external latent contract as VIBLayer."""
+
+    def __init__(self, latent_dim: int = 16, **kwargs: Any):
+        super().__init__(**kwargs)
+        self.latent_dim = int(latent_dim)
+        self.projection = keras.layers.Dense(self.latent_dim, name="projection")
+
+    def call(self, inputs: tf.Tensor) -> tf.Tensor:
+        return self.projection(inputs)
+
+    def get_config(self) -> dict[str, Any]:
+        return {**super().get_config(), "latent_dim": self.latent_dim}
+
+
+@keras.utils.register_keras_serializable(package="VIBANN")
 class HardnessCurveLayer(keras.layers.Layer):
     """Positive, continuous indentation-size-effect power-law curve."""
 
@@ -495,6 +511,54 @@ class SparseSimplexDecoder(keras.layers.Layer):
 
 
 @keras.utils.register_keras_serializable(package="VIBANN")
+class SoftmaxSimplexDecoder(keras.layers.Layer):
+    """Dense simplex reconstruction baseline without learned support selection."""
+
+    def __init__(self, n_elements: int, **kwargs: Any):
+        super().__init__(**kwargs)
+        self.n_elements = int(n_elements)
+        self.logits = keras.layers.Dense(self.n_elements, name="logits")
+
+    def call(self, inputs: tf.Tensor) -> tf.Tensor:
+        return tf.nn.softmax(self.logits(inputs), axis=-1)
+
+    def get_config(self) -> dict[str, Any]:
+        return {**super().get_config(), "n_elements": self.n_elements}
+
+
+@keras.utils.register_keras_serializable(package="VIBANN")
+class CompositionVectorizer(keras.layers.Layer):
+    """Recover a fixed vocabulary-aligned composition vector from element tokens."""
+
+    def __init__(self, n_elements: int, **kwargs: Any):
+        super().__init__(**kwargs)
+        self.n_elements = int(n_elements)
+
+    def call(self, inputs: tuple[tf.Tensor, tf.Tensor]) -> tf.Tensor:
+        element_ids, fractions = inputs
+        basis = tf.one_hot(element_ids - 1, self.n_elements, dtype=fractions.dtype)
+        return tf.reduce_sum(basis * fractions, axis=1)
+
+    def get_config(self) -> dict[str, Any]:
+        return {**super().get_config(), "n_elements": self.n_elements}
+
+
+@keras.utils.register_keras_serializable(package="VIBANN")
+class ZeroInputAnchor(keras.layers.Layer):
+    """Connect intentionally ablated inputs without changing the forward value."""
+
+    def call(self, inputs: tuple[tf.Tensor, ...]) -> tf.Tensor:
+        output = inputs[0]
+        for value in inputs[1:]:
+            anchor = tf.reshape(tf.cast(value, output.dtype), (tf.shape(value)[0], -1))[:, :1]
+            output = output + anchor * 0.0
+        return output
+
+    def compute_output_shape(self, input_shape: tuple[tf.TensorShape, ...]) -> tf.TensorShape:
+        return input_shape[0]
+
+
+@keras.utils.register_keras_serializable(package="VIBANN")
 class ElementTokenFusion(keras.layers.Layer):
     """Fuse element embedding, fraction features, and physical descriptors."""
 
@@ -845,14 +909,6 @@ def build_vibann(
     )
     load_raw = keras.Input((1,), dtype="float32", name="load_raw")
 
-    tokens = ElementTokenFusion(
-        vocabulary_size=n_elements,
-        token_dim=config.token_dim,
-        embedding_dim=embedding_matrix.shape[1],
-        embedding_trainable=config.element_embedding_trainable,
-        embedding_initializer=initializer,
-        name="element_token_fusion",
-    )((element_ids, fractions, descriptors))
     global_state = GlobalStateEncoder(
         categorical_cardinalities,
         config.categorical_embedding_dim,
@@ -862,34 +918,67 @@ def build_vibann(
     )((global_numeric, global_categorical))
     if not config.use_process_context:
         global_state = FixedScale(0.0, name="process_context_ablation")(global_state)
-    attention_edge_features = edge_features
-    if not config.use_physical_edge_bias:
-        attention_edge_features = FixedScale(0.0, name="physical_edge_ablation")(edge_features)
-    pair_attention_weights = []
-    for layer_index in range(config.transformer_layers):
-        tokens, layer_attention = TransformerEncoderBlock(
-            config.token_dim,
-            config.transformer_heads,
-            config.transformer_ff_dim,
-            config.edge_bias_hidden_dim,
-            config.dropout_rate,
-            name=f"transformer_{layer_index + 1}",
-        )(tokens, attention_edge_features, token_mask)
-        pair_attention_weights.append(layer_attention)
-    pooled, attention_weights = MaskedAttentionPooling(name="token_pooling")(tokens, token_mask)
-    chemical_latent = VIBLayer(
-        config.chemical_latent_dim,
-        config.chemical_beta_initial,
-        name="vib_chemical",
-    )(pooled)
-    context_latent = VIBLayer(
-        config.context_latent_dim,
-        config.context_beta_initial,
-        name="vib_context",
-    )(global_state)
-    predictor_latent = DisentangledFusion(
-        config.disentangle_weight, name="predictor_latent_fusion"
-    )((chemical_latent, context_latent))
+    attention_weights = None
+    pair_attention_weights: list[tf.Tensor] = []
+    if config.composition_encoder == "element_transformer":
+        tokens = ElementTokenFusion(
+            vocabulary_size=n_elements,
+            token_dim=config.token_dim,
+            embedding_dim=embedding_matrix.shape[1],
+            embedding_trainable=config.element_embedding_trainable,
+            embedding_initializer=initializer,
+            name="element_token_fusion",
+        )((element_ids, fractions, descriptors))
+        attention_edge_features = edge_features
+        if not config.use_physical_edge_bias:
+            attention_edge_features = FixedScale(0.0, name="physical_edge_ablation")(edge_features)
+        for layer_index in range(config.transformer_layers):
+            tokens, layer_attention = TransformerEncoderBlock(
+                config.token_dim,
+                config.transformer_heads,
+                config.transformer_ff_dim,
+                config.edge_bias_hidden_dim,
+                config.dropout_rate,
+                name=f"transformer_{layer_index + 1}",
+            )(tokens, attention_edge_features, token_mask)
+            pair_attention_weights.append(layer_attention)
+        pooled, attention_weights = MaskedAttentionPooling(name="token_pooling")(tokens, token_mask)
+    else:
+        composition_vector = CompositionVectorizer(
+            n_elements, name="composition_vector"
+        )((element_ids, fractions))
+        pooled = _dense_block(
+            composition_vector, config.transformer_ff_dim, config.dropout_rate, "composition_mlp_1"
+        )
+        pooled = _dense_block(pooled, config.token_dim, config.dropout_rate, "composition_mlp_2")
+        pooled = ZeroInputAnchor(name="composition_mlp_ablation_anchor")((
+            pooled, descriptors, edge_features, token_mask,
+        ))
+
+    def latent_projection(source: tf.Tensor, dimension: int, beta: float, name: str) -> tf.Tensor:
+        if config.use_vib:
+            return VIBLayer(dimension, beta, name=name)(source)
+        return DeterministicLatent(dimension, name=name)(source)
+
+    if config.factorized_latent:
+        chemical_latent = latent_projection(
+            pooled, config.chemical_latent_dim, config.chemical_beta_initial, "vib_chemical"
+        )
+        context_latent = latent_projection(
+            global_state, config.context_latent_dim, config.context_beta_initial, "vib_context"
+        )
+        predictor_latent = DisentangledFusion(
+            config.disentangle_weight, name="predictor_latent_fusion"
+        )((chemical_latent, context_latent))
+    else:
+        joint_state = keras.layers.Concatenate(name="single_latent_inputs")([pooled, global_state])
+        chemical_latent = latent_projection(
+            joint_state,
+            config.chemical_latent_dim + config.context_latent_dim,
+            config.chemical_beta_initial,
+            "vib_chemical",
+        )
+        predictor_latent = keras.layers.Identity(name="predictor_latent_fusion")(chemical_latent)
 
     hardness_hidden = _dense_block(predictor_latent, 64, config.dropout_rate, "hardness_1")
     auxiliary_outputs: dict[str, tf.Tensor] = {}
@@ -944,15 +1033,18 @@ def build_vibann(
     decoded = _dense_block(chemical_latent, 128, config.dropout_rate, "decoder_1")
     decoded = _dense_block(decoded, 64, config.dropout_rate, "decoder_2")
     decoder_max = config.decoder_active_elements or config.decoder_max_elements
-    reconstruction = SparseSimplexDecoder(
-        n_elements,
-        min_elements=min(config.decoder_min_elements, n_elements),
-        max_elements=min(decoder_max, n_elements),
-        presence_threshold=config.decoder_presence_threshold,
-        sparsity_weight=config.decoder_sparsity_weight,
-        temperature=config.decoder_gumbel_temperature,
-        name="composition",
-    )(decoded)
+    if config.decoder_type == "sparse_simplex":
+        reconstruction = SparseSimplexDecoder(
+            n_elements,
+            min_elements=min(config.decoder_min_elements, n_elements),
+            max_elements=min(decoder_max, n_elements),
+            presence_threshold=config.decoder_presence_threshold,
+            sparsity_weight=config.decoder_sparsity_weight,
+            temperature=config.decoder_gumbel_temperature,
+            name="composition",
+        )(decoded)
+    else:
+        reconstruction = SoftmaxSimplexDecoder(n_elements, name="composition")(decoded)
     model = HeteroscedasticVIBANN(
         inputs={
             "element_ids": element_ids,
@@ -977,7 +1069,7 @@ def build_vibann(
             "composition": reconstruction,
             **auxiliary_outputs,
         },
-        name="FactorizedHierarchicalVIBANN",
+        name="FactorizedHierarchicalVIBANN" if config.factorized_latent else "SingleLatentVIBANN",
     )
     model._vibann_attention_weights = attention_weights
     model._vibann_pair_attention_weights = pair_attention_weights
@@ -987,6 +1079,10 @@ def build_vibann(
     model._hardness_uncertainty_mode = config.hardness_uncertainty_mode
     model._hardness_quantiles = config.hardness_quantiles
     model._continuous_aleatoric_tasks = config.continuous_aleatoric_tasks
+    model._composition_encoder = config.composition_encoder
+    model._use_vib = config.use_vib
+    model._factorized_latent = config.factorized_latent
+    model._decoder_type = config.decoder_type
     return model
 
 
@@ -1001,12 +1097,27 @@ def _named_model_inputs(model: keras.Model, names: tuple[str, ...]) -> dict[str,
 
 
 def make_chemical_encoder(model: keras.Model) -> keras.Model:
+    try:
+        model.get_layer("single_latent_inputs")
+    except ValueError:
+        pass
+    else:
+        raise ValueError(
+            "Chemical-only encoding is undefined for the single-latent ablation; "
+            "inverse design requires model.factorized_latent=true."
+        )
     chemistry_names = ("element_ids", "fractions", "descriptors", "edge_features", "token_mask")
     inputs = _named_model_inputs(model, chemistry_names)
     return keras.Model(inputs, model.get_layer("vib_chemical").output, name="chemical_encoder")
 
 
 def make_context_encoder(model: keras.Model) -> keras.Model:
+    try:
+        model.get_layer("single_latent_inputs")
+    except ValueError:
+        pass
+    else:
+        raise ValueError("A separate context encoder does not exist in the single-latent ablation.")
     context_names = ("global_numeric", "global_categorical")
     inputs = _named_model_inputs(model, context_names)
     return keras.Model(inputs, model.get_layer("vib_context").output, name="context_encoder")
@@ -1031,9 +1142,13 @@ def make_decoder(model: keras.Model) -> keras.Model:
 
 
 def make_attention_extractor(model: keras.Model) -> keras.Model:
+    try:
+        pooling = model.get_layer("token_pooling")
+    except ValueError as error:
+        raise ValueError("Attention extraction is unavailable for composition_encoder=composition_mlp.") from error
     names = ("element_ids", "fractions", "descriptors", "edge_features", "token_mask")
     return keras.Model(
-        _named_model_inputs(model, names), model.get_layer("token_pooling").output[1], name="token_attention"
+        _named_model_inputs(model, names), pooling.output[1], name="token_attention"
     )
 
 
@@ -1057,6 +1172,7 @@ CUSTOM_OBJECTS = {
     "MCDropout": MCDropout,
     "FixedScale": FixedScale,
     "VIBLayer": VIBLayer,
+    "DeterministicLatent": DeterministicLatent,
     "HardnessCurveLayer": HardnessCurveLayer,
     "HardnessQuantileCurveLayer": HardnessQuantileCurveLayer,
     "HardnessPointWithinBand": HardnessPointWithinBand,
@@ -1065,6 +1181,9 @@ CUSTOM_OBJECTS = {
     "DisentangledFusion": DisentangledFusion,
     "HeteroscedasticVIBANN": HeteroscedasticVIBANN,
     "SparseSimplexDecoder": SparseSimplexDecoder,
+    "SoftmaxSimplexDecoder": SoftmaxSimplexDecoder,
+    "CompositionVectorizer": CompositionVectorizer,
+    "ZeroInputAnchor": ZeroInputAnchor,
     "ElementTokenFusion": ElementTokenFusion,
     "GlobalStateEncoder": GlobalStateEncoder,
     "PhysicalEdgeMultiHeadAttention": PhysicalEdgeMultiHeadAttention,

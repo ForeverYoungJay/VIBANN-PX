@@ -3,12 +3,32 @@
   "experiments": {
     "full": {
       "model": {
+        "composition_encoder": "element_transformer",
+        "use_vib": true,
+        "factorized_latent": true,
+        "decoder_type": "sparse_simplex",
         "hardness_uncertainty_mode": "cqr",
         "disentangle_weight": 0.0001,
         "use_physical_edge_bias": true,
         "use_process_context": true
       },
-      "uncertainty": {"mondrian_bins": 2}
+      "uncertainty": {"backend": "deep_ensemble", "mondrian_bins": 2}
+    },
+    "composition_mlp_instead_of_element_transformer": {
+      "model": {"composition_encoder": "composition_mlp"}
+    },
+    "deterministic_instead_of_vib_latent": {
+      "model": {"use_vib": false}
+    },
+    "single_instead_of_factorized_latent": {
+      "model": {"factorized_latent": false}
+    },
+    "softmax_instead_of_sparse_simplex_decoder": {
+      "model": {"decoder_type": "softmax"}
+    },
+    "mc_dropout_instead_of_deep_ensemble": {
+      "training": {"seeds": [1]},
+      "uncertainty": {"backend": "mc_dropout"}
     },
     "gaussian_nll_instead_of_cqr": {
       "model": {"hardness_uncertainty_mode": "gaussian_nll"}

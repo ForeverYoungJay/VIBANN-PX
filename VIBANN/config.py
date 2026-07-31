@@ -75,6 +75,10 @@ class DataConfig:
 
 @dataclass(frozen=True)
 class ModelConfig:
+    composition_encoder: str = "element_transformer"
+    use_vib: bool = True
+    factorized_latent: bool = True
+    decoder_type: str = "sparse_simplex"
     chemical_latent_dim: int = 16
     context_latent_dim: int = 4
     dropout_rate: float = 0.33
@@ -143,6 +147,7 @@ class TrainingConfig:
 
 @dataclass(frozen=True)
 class UncertaintyConfig:
+    backend: str = "deep_ensemble"
     evaluation_passes: int = 100
     calibration_passes: int = 300
     alpha: float = 0.10
@@ -218,6 +223,12 @@ class ExperimentConfig:
             errors.append("data.base_element_min_fraction must be in (0, 1]")
         if any(value <= 0.0 for value in self.data.family_weight_overrides.values()):
             errors.append("data.family_weight_overrides values must be positive")
+        if self.model.composition_encoder not in {"element_transformer", "composition_mlp"}:
+            errors.append("model.composition_encoder must be element_transformer or composition_mlp")
+        if not isinstance(self.model.use_vib, bool) or not isinstance(self.model.factorized_latent, bool):
+            errors.append("model.use_vib and model.factorized_latent must be boolean")
+        if self.model.decoder_type not in {"sparse_simplex", "softmax"}:
+            errors.append("model.decoder_type must be sparse_simplex or softmax")
         if self.model.token_dim % self.model.transformer_heads != 0:
             errors.append("model.token_dim must be divisible by model.transformer_heads")
         if not 0.0 <= self.model.dropout_rate < 1.0:
@@ -269,8 +280,14 @@ class ExperimentConfig:
             errors.append("training.gfa_target_correlation must be in [-1, 1]")
         if self.training.gfa_min_joint_labels < 2:
             errors.append("training.gfa_min_joint_labels must be at least 2")
-        if len(self.training.seeds) < 2 or len(set(self.training.seeds)) != len(self.training.seeds):
-            errors.append("training.seeds must contain at least two unique values")
+        if self.uncertainty.backend not in {"deep_ensemble", "mc_dropout"}:
+            errors.append("uncertainty.backend must be deep_ensemble or mc_dropout")
+        if len(set(self.training.seeds)) != len(self.training.seeds):
+            errors.append("training.seeds must be unique")
+        if self.uncertainty.backend == "deep_ensemble" and len(self.training.seeds) < 2:
+            errors.append("deep_ensemble requires at least two training seeds")
+        if self.uncertainty.backend == "mc_dropout" and len(self.training.seeds) != 1:
+            errors.append("mc_dropout requires exactly one training seed")
         if not 0.0 < self.uncertainty.alpha < 1.0:
             errors.append("uncertainty.alpha must be in (0, 1)")
         if self.model.hardness_uncertainty_mode == "cqr":

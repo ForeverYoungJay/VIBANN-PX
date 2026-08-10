@@ -17,6 +17,17 @@ from .config import CONTINUOUS_TASKS, UncertaintyConfig
 from .data import ArrayPartition, PreparedData, partition_model_inputs
 from .model import set_mc_dropout
 
+# Every continuous target is produced by a softplus-based head, so the model
+# cannot emit a negative value and the dataset loader rejects negative labels.
+# Their calibrated intervals may therefore be clamped at zero without giving up
+# any coverage.
+STRUCTURAL_LOWER_BOUNDS: dict[str, float] = {task: 0.0 for task in CONTINUOUS_TASKS}
+
+
+def structural_lower_bound(task: str, enforce: bool) -> float | None:
+    """Physical floor guaranteed by the prediction head, or None if disabled."""
+    return STRUCTURAL_LOWER_BOUNDS.get(task) if enforce else None
+
 
 @dataclass(frozen=True)
 class PredictiveDistribution:
@@ -43,12 +54,28 @@ class UncertaintyCalibration:
     mondrian_corrections: tuple[float, ...] = ()
     mondrian_counts: tuple[int, ...] = ()
     status: str = "available"
+    # Exchangeable unit behind the quantile: "row" or "group". Rows sharing a
+    # composition or literature source are not independent, so the group unit
+    # reports the honest effective sample size.
+    unit: str = "row"
+    unit_count: int = 0
+    # Value the target cannot fall below by construction (the prediction heads
+    # are softplus-based, so strength and elongation are non-negative). Clamping
+    # the interval there removes a region no observation can occupy: coverage is
+    # unchanged, while the width and the LCB stop being dominated by an
+    # impossible range. ``None`` disables the clamp.
+    physical_lower_bound: float | None = None
 
     def _correction(self, mean: np.ndarray) -> np.ndarray:
         if not self.mondrian_edges or not self.mondrian_corrections:
             return np.full_like(mean, self.cqr_correction, dtype=np.float32)
         bins = np.digitize(mean, np.asarray(self.mondrian_edges), right=False)
         return np.asarray(self.mondrian_corrections, dtype=np.float32)[bins]
+
+    def _clamp(self, lower: np.ndarray) -> np.ndarray:
+        if self.physical_lower_bound is None:
+            return lower
+        return np.maximum(lower, np.asarray(self.physical_lower_bound, dtype=lower.dtype))
 
     def interval(self, distribution: PredictiveDistribution) -> tuple[np.ndarray, np.ndarray]:
         if self.status != "available":
@@ -58,21 +85,38 @@ class UncertaintyCalibration:
             if distribution.lower_quantile is None or distribution.upper_quantile is None:
                 raise ValueError("CQR calibration requires lower and upper quantile predictions.")
             correction = self._correction(distribution.mean)
-            return distribution.lower_quantile - correction, distribution.upper_quantile + correction
+            return (
+                self._clamp(distribution.lower_quantile - correction),
+                distribution.upper_quantile + correction,
+            )
         multiplier = (
             self._correction(distribution.mean)
             if self.mondrian_edges and self.mondrian_corrections
             else self.normalized_residual_quantile
         )
         radius = multiplier * distribution.standard_deviation
-        return distribution.mean - radius, distribution.mean + radius
+        return self._clamp(distribution.mean - radius), distribution.mean + radius
 
     def lower_bound(self, distribution: PredictiveDistribution) -> np.ndarray:
         if self.status != "available":
             return np.full_like(distribution.mean, np.nan, dtype=np.float32)
-        if self.method == "cqr":
-            return self.interval(distribution)[0]
         return self.interval(distribution)[0]
+
+    def upper_bound(self, distribution: PredictiveDistribution) -> np.ndarray:
+        """Conservative bound for a property that should be minimized."""
+        if self.status != "available":
+            return np.full_like(distribution.mean, np.nan, dtype=np.float32)
+        return self.interval(distribution)[1]
+
+    def _correction_tensor(self, mean: tf.Tensor) -> tf.Tensor:
+        if self.mondrian_edges and self.mondrian_corrections:
+            bins = tf.searchsorted(
+                tf.constant(self.mondrian_edges, dtype=mean.dtype), mean, side="right"
+            )
+            return tf.gather(tf.constant(self.mondrian_corrections, dtype=mean.dtype), bins)
+        if self.method == "cqr":
+            return tf.fill(tf.shape(mean), tf.cast(self.cqr_correction, mean.dtype))
+        return tf.fill(tf.shape(mean), tf.cast(self.normalized_residual_quantile, mean.dtype))
 
     def lower_bound_tensor(
         self,
@@ -83,24 +127,32 @@ class UncertaintyCalibration:
         """TensorFlow equivalent of ``lower_bound`` for differentiable design."""
         if self.status != "available":
             raise ValueError(f"Primary-task calibration is unavailable: {self.status}.")
-        if self.mondrian_edges and self.mondrian_corrections:
-            bins = tf.searchsorted(
-                tf.constant(self.mondrian_edges, dtype=mean.dtype), mean, side="right"
-            )
-            correction = tf.gather(
-                tf.constant(self.mondrian_corrections, dtype=mean.dtype), bins
-            )
-        elif self.method == "cqr":
-            correction = tf.fill(tf.shape(mean), tf.cast(self.cqr_correction, mean.dtype))
-        else:
-            correction = tf.fill(
-                tf.shape(mean), tf.cast(self.normalized_residual_quantile, mean.dtype)
-            )
+        correction = self._correction_tensor(mean)
         if self.method == "cqr":
             if lower_quantile is None:
                 raise ValueError("CQR tensor lower bound requires a lower quantile.")
-            return lower_quantile - correction
-        return mean - correction * sigma
+            bound = lower_quantile - correction
+        else:
+            bound = mean - correction * sigma
+        if self.physical_lower_bound is None:
+            return bound
+        return tf.maximum(bound, tf.cast(self.physical_lower_bound, bound.dtype))
+
+    def upper_bound_tensor(
+        self,
+        mean: tf.Tensor,
+        sigma: tf.Tensor,
+        upper_quantile: tf.Tensor | None = None,
+    ) -> tf.Tensor:
+        """TensorFlow equivalent of ``upper_bound`` for differentiable design."""
+        if self.status != "available":
+            raise ValueError(f"Primary-task calibration is unavailable: {self.status}.")
+        correction = self._correction_tensor(mean)
+        if self.method == "cqr":
+            if upper_quantile is None:
+                raise ValueError("CQR tensor upper bound requires an upper quantile.")
+            return upper_quantile + correction
+        return mean + correction * sigma
 
 
 @dataclass(frozen=True)
@@ -110,18 +162,42 @@ class ContinuousTaskCalibration:
     alpha: float
     sample_count: int
     status: str
+    unit: str = "row"
+    unit_count: int = 0
+    # See UncertaintyCalibration.physical_lower_bound.
+    physical_lower_bound: float | None = None
+
+    def _clamp(self, lower: np.ndarray) -> np.ndarray:
+        if self.physical_lower_bound is None:
+            return lower
+        return np.maximum(lower, np.asarray(self.physical_lower_bound, dtype=lower.dtype))
 
     def lower_bound(self, mean: np.ndarray, sigma: np.ndarray) -> np.ndarray:
         if self.status != "available":
             return np.full_like(mean, np.nan, dtype=np.float32)
-        return mean - self.residual_quantile * sigma
+        return self._clamp(mean - self.residual_quantile * sigma)
+
+    def lower_bound_tensor(self, mean: tf.Tensor, sigma: tf.Tensor) -> tf.Tensor:
+        """TensorFlow equivalent of ``lower_bound`` for differentiable design."""
+        if self.status != "available":
+            raise ValueError(f"Calibration for '{self.task}' is unavailable: {self.status}.")
+        bound = mean - tf.cast(self.residual_quantile, mean.dtype) * sigma
+        if self.physical_lower_bound is None:
+            return bound
+        return tf.maximum(bound, tf.cast(self.physical_lower_bound, bound.dtype))
+
+    def upper_bound(self, mean: np.ndarray, sigma: np.ndarray) -> np.ndarray:
+        """Conservative bound for a property that should be minimized."""
+        if self.status != "available":
+            return np.full_like(mean, np.nan, dtype=np.float32)
+        return mean + self.residual_quantile * sigma
 
     def interval(self, mean: np.ndarray, sigma: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         if self.status != "available":
             unavailable = np.full_like(mean, np.nan, dtype=np.float32)
             return unavailable, unavailable.copy()
         radius = self.residual_quantile * sigma
-        return mean - radius, mean + radius
+        return self._clamp(mean - radius), mean + radius
 
 
 @dataclass(frozen=True)
@@ -533,6 +609,48 @@ def mc_predict(
     )
 
 
+def conformal_units(
+    scores: np.ndarray,
+    means: np.ndarray,
+    groups: np.ndarray | None,
+    unit: str,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Collapse calibration rows to exchangeable units before taking a quantile.
+
+    Rows that share a composition or a literature source are not independent
+    draws, so a row-level conformal quantile overstates the effective sample
+    size. With ``unit='group'`` each connected group contributes exactly one
+    score, taken as the worst row in that group so the resulting interval is
+    conservative at the group level.
+    """
+    scores = np.asarray(scores, dtype=np.float64).reshape(-1)
+    means = np.asarray(means, dtype=np.float64).reshape(-1)
+    if unit not in {"row", "group"}:
+        raise ValueError(f"conformal_unit must be 'row' or 'group', got '{unit}'.")
+    if unit == "row" or groups is None:
+        return scores, means, int(scores.size)
+    labels = np.asarray(groups).reshape(-1)
+    if labels.size != scores.size:
+        raise ValueError("Group labels must align with the calibration scores.")
+    _, inverse = np.unique(labels, return_inverse=True)
+    total = int(inverse.max()) + 1 if inverse.size else 0
+    unit_scores = np.full(total, -np.inf, dtype=np.float64)
+    unit_means = np.zeros(total, dtype=np.float64)
+    counts = np.zeros(total, dtype=np.float64)
+    np.maximum.at(unit_scores, inverse, scores)
+    np.add.at(unit_means, inverse, means)
+    np.add.at(counts, inverse, 1.0)
+    return unit_scores, unit_means / np.maximum(counts, 1.0), total
+
+
+def _conformal_quantile(scores: np.ndarray, alpha: float) -> float:
+    count = int(np.asarray(scores).size)
+    if count < 1:
+        return float("nan")
+    level = min(1.0, np.ceil((count + 1) * (1.0 - alpha)) / count)
+    return float(np.quantile(scores, level, method="higher"))
+
+
 def _mondrian_parameters(
     scores: np.ndarray,
     means: np.ndarray,
@@ -599,33 +717,45 @@ def calibrate_uncertainty(
         calibration.task_targets[task][observed_mask] * task_scale + task_mean
     )
     n = int(observed_values.size)
-    status = "available" if n >= config.minimum_calibration_labels else "unavailable_insufficient_labels"
+    groups = getattr(calibration, "group", None)
+    observed_groups = None if groups is None else np.asarray(groups)[observed_mask]
+    observed_means = distribution.mean[observed_mask]
     if distribution.lower_quantile is not None and distribution.upper_quantile is not None:
         lower = distribution.lower_quantile[observed_mask]
         upper = distribution.upper_quantile[observed_mask]
-        scores = np.maximum.reduce([lower - observed_values, observed_values - upper, np.zeros(n)])
-        quantile_level = min(1.0, np.ceil((n + 1) * (1.0 - config.alpha)) / n)
-        correction = float(np.quantile(scores, quantile_level, method="higher"))
-        edges, corrections, counts = _mondrian_parameters(
-            scores, distribution.mean[observed_mask], correction, config
-        )
-        return UncertaintyCalibration(
-            0.0, config.alpha, n, method="cqr", cqr_correction=correction,
-            mondrian_edges=edges, mondrian_corrections=corrections, status=status,
-            mondrian_counts=counts,
-        ), distribution
-    sigma = np.maximum(distribution.standard_deviation[observed_mask], config.sigma_epsilon)
-    scores = np.abs(observed_values - distribution.mean[observed_mask]) / sigma
-    # Finite-sample split-conformal quantile ("higher" prevents interpolation).
-    quantile_level = min(1.0, np.ceil((n + 1) * (1.0 - config.alpha)) / n)
-    quantile = float(np.quantile(scores, quantile_level, method="higher"))
-    edges, corrections, counts = _mondrian_parameters(
-        scores, distribution.mean[observed_mask], quantile, config
+        row_scores = np.maximum.reduce([lower - observed_values, observed_values - upper, np.zeros(n)])
+        method = "cqr"
+    else:
+        sigma = np.maximum(distribution.standard_deviation[observed_mask], config.sigma_epsilon)
+        row_scores = np.abs(observed_values - observed_means) / sigma
+        method = "normalized_residual"
+    scores, means, unit_count = conformal_units(
+        row_scores, observed_means, observed_groups, config.conformal_unit
     )
+    # The availability gate counts exchangeable units, not rows, because that is
+    # what the finite-sample quantile actually depends on.
+    status = (
+        "available" if unit_count >= config.minimum_calibration_labels
+        else "unavailable_insufficient_calibration_units"
+    )
+    quantile = _conformal_quantile(scores, config.alpha)
+    edges, corrections, counts = _mondrian_parameters(scores, means, quantile, config)
+    # The quantile itself is fitted on unclamped scores, so the conformal
+    # construction is untouched; the floor only trims the reported interval.
+    floor = structural_lower_bound(task, config.enforce_physical_bounds)
+    if method == "cqr":
+        return UncertaintyCalibration(
+            0.0, config.alpha, n, method="cqr", cqr_correction=quantile,
+            mondrian_edges=edges, mondrian_corrections=corrections, status=status,
+            mondrian_counts=counts, unit=config.conformal_unit, unit_count=unit_count,
+            physical_lower_bound=floor,
+        ), distribution
     return UncertaintyCalibration(
         quantile, config.alpha, n, method="normalized_residual",
         mondrian_edges=edges, mondrian_corrections=corrections,
         mondrian_counts=counts, status=status,
+        unit=config.conformal_unit, unit_count=unit_count,
+        physical_lower_bound=floor,
     ), distribution
 
 
@@ -683,14 +813,28 @@ def calibrate_multitask(
             aleatoric = np.zeros(member_mean.shape[1], dtype=np.float64)
         sigma = np.sqrt(np.maximum(epistemic + aleatoric, config.sigma_epsilon ** 2))
         actual = (data.calibration.task_targets[task] * data.task_scales[task] + data.task_means[task])
+        unit_count = 0
         if n >= 2:
-            scores = np.abs(actual[observed] - member_mean.mean(axis=0)[observed]) / sigma[observed]
-            level = min(1.0, np.ceil((n + 1) * (1.0 - config.alpha)) / n)
-            residual_quantile = float(np.quantile(scores, level, method="higher"))
+            row_scores = np.abs(actual[observed] - member_mean.mean(axis=0)[observed]) / sigma[observed]
+            groups = getattr(data.calibration, "group", None)
+            scores, _, unit_count = conformal_units(
+                row_scores,
+                member_mean.mean(axis=0)[observed],
+                None if groups is None else np.asarray(groups)[observed],
+                config.conformal_unit,
+            )
+            residual_quantile = _conformal_quantile(scores, config.alpha)
         else:
             residual_quantile = float("nan")
-        status = "available" if n >= config.minimum_calibration_labels else "unavailable_insufficient_labels"
-        continuous[task] = ContinuousTaskCalibration(task, residual_quantile, config.alpha, n, status)
+        status = (
+            "available" if unit_count >= config.minimum_calibration_labels
+            else "unavailable_insufficient_calibration_units"
+        )
+        continuous[task] = ContinuousTaskCalibration(
+            task, residual_quantile, config.alpha, n, status,
+            unit=config.conformal_unit, unit_count=unit_count,
+            physical_lower_bound=structural_lower_bound(task, config.enforce_physical_bounds),
+        )
 
     probability: ProbabilityCalibration | None = None
     if "P_glass" in data.active_tasks:

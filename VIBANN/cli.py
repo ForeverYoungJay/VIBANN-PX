@@ -12,6 +12,7 @@ import pandas as pd
 
 from .config import ExperimentConfig, SUPERVISED_TASKS
 from .data import (
+    dataset_fingerprint,
     load_dataset,
     load_preprocessing_artifacts,
     partition_model_inputs,
@@ -22,9 +23,11 @@ from .evaluation import (
     evaluate_continuous_distribution,
     evaluate_distribution,
     evaluate_multitask_predictions,
+    irreducible_label_noise,
     multitask_prediction_table,
     prediction_table,
 )
+from .model import make_chemical_encoder, make_decoder, set_mc_dropout
 from .inverse_design import (
     build_design_space,
     calibrate_design_thresholds,
@@ -253,10 +256,74 @@ def _predict_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def _design_config(args: argparse.Namespace) -> ExperimentConfig:
+    """Reuse the trained configuration; allow only the design section to change.
+
+    Data, model, training and uncertainty settings determine the partition, the
+    scalers and the conformal calibration. Letting a fresh ``--config`` override
+    them would recalibrate the ensemble on rows it was fitted on.
+    """
+    saved = _saved_config(args.model)
+    if args.config is None:
+        return saved
+    override = ExperimentConfig.load(args.config)
+    frozen = {
+        "data": (saved.data, override.data),
+        "model": (saved.model, override.model),
+        "training": (saved.training, override.training),
+        "uncertainty": (saved.uncertainty, override.uncertainty),
+    }
+    changed = sorted(name for name, (left, right) in frozen.items() if left != right)
+    if changed:
+        raise ValueError(
+            "inverse-design may only override the 'design' section. These sections differ "
+            f"from the trained configuration: {', '.join(changed)}. Retrain if they must change."
+        )
+    return replace(saved, design=override.design).validate()
+
+
+def _verify_saved_split(model_path: Path, data, fingerprint: dict[str, str]) -> None:
+    """Fail loudly when the reloaded data or split differs from the trained one."""
+    recorded_path = model_path / "data_fingerprint.json"
+    if not recorded_path.is_file():
+        raise FileNotFoundError(
+            f"Missing {recorded_path}. Retrain so inverse design can verify it reuses the "
+            "training partition."
+        )
+    recorded = json.loads(recorded_path.read_text(encoding="utf-8"))
+    mismatched = sorted(key for key, value in fingerprint.items() if recorded.get(key) != value)
+    if mismatched:
+        raise ValueError(
+            "The supplied --data/--config does not match the trained ensemble "
+            f"({', '.join(mismatched)} differ). Inverse design would recalibrate on rows the "
+            "model was fitted on."
+        )
+    manifest = model_path / "ensemble.json"
+    member = model_path
+    if manifest.is_file():
+        member = model_path / json.loads(manifest.read_text(encoding="utf-8"))["members"][0]["path"]
+    saved_indices = np.load(member / "split_indices.npz")
+    rebuilt = {
+        "train": data.train.row_index,
+        "validation": data.validation.row_index,
+        "calibration": data.calibration.row_index,
+        "test": data.test.row_index,
+    }
+    differing = sorted(
+        name for name, rows in rebuilt.items()
+        if not np.array_equal(np.asarray(saved_indices[name]), np.asarray(rows))
+    )
+    if differing:
+        raise RuntimeError(
+            "Rebuilt partitions differ from the saved split for: " + ", ".join(differing)
+        )
+
+
 def _inverse_design_command(args: argparse.Namespace) -> int:
-    config = _config(args.config) if args.config else _saved_config(args.model)
+    config = _design_config(args)
     frame = load_dataset(args.data, config.data)
     data = prepare_data(frame, config.data)
+    _verify_saved_split(args.model, data, dataset_fingerprint(args.data, config.data))
     primary = config.data.primary_task
     _require_primary_partitions(data, primary)
     models = load_ensemble_models(args.model)
@@ -370,6 +437,62 @@ def _require_primary_partitions(data, task: str) -> None:
         )
 
 
+def _decoder_relaxation_gap(model, data) -> dict[str, float]:
+    """Quantify the sparse decoder's train/inference mismatch on the test split.
+
+    Reconstruction is trained through a relaxed Gumbel gate in which every
+    element is non-zero, while candidate generation uses the hard top-k support.
+    The gap between the two reconstructions is therefore a property of the
+    method, not a bug, but it must be reported rather than assumed negligible.
+    """
+    encoder = make_chemical_encoder(model)
+    decoder = make_decoder(model)
+    set_mc_dropout(model, False)
+    inputs = partition_model_inputs(data.test)
+    latents = encoder.predict(
+        {key: inputs[key] for key in
+         ("element_ids", "fractions", "descriptors", "edge_features", "token_mask")},
+        verbose=0,
+    )
+    hard = np.asarray(decoder(latents, training=False))
+    soft = np.asarray(decoder(latents, training=True))
+    truth = np.asarray(data.test.composition, dtype=np.float64)
+    return {
+        "mean_absolute_difference_soft_vs_hard": float(np.abs(soft - hard).sum(axis=1).mean()),
+        "mean_absolute_reconstruction_error_hard": float(np.abs(hard - truth).sum(axis=1).mean()),
+        "mean_absolute_reconstruction_error_soft": float(np.abs(soft - truth).sum(axis=1).mean()),
+        "mean_active_elements_hard": float(np.count_nonzero(hard > 1.0e-8, axis=1).mean()),
+        "mean_active_elements_soft": float(np.count_nonzero(soft > 1.0e-8, axis=1).mean()),
+    }
+
+
+def _irreducible_noise_floor(data) -> dict[str, dict[str, float | int]]:
+    """Error floor from rows that share every model input but differ in label."""
+    partitions = (data.train, data.validation, data.calibration, data.test)
+    model_inputs = np.concatenate([
+        np.concatenate(
+            [
+                partition.composition,
+                partition.global_numeric,
+                partition.global_categorical.astype(np.float64),
+            ],
+            axis=1,
+        )
+        for partition in partitions
+    ])
+    targets: dict[str, np.ndarray] = {}
+    masks: dict[str, np.ndarray] = {}
+    for task in data.active_tasks:
+        if task not in data.task_means:
+            continue
+        targets[task] = np.concatenate([
+            partition.task_targets[task] * data.task_scales[task] + data.task_means[task]
+            for partition in partitions
+        ])
+        masks[task] = np.concatenate([partition.task_masks[task] for partition in partitions])
+    return irreducible_label_noise(model_inputs, targets, masks)
+
+
 def _fixed_evaluation_edges(data, task: str, bins: int) -> tuple[float, ...]:
     """Build a model-independent evaluation grid from physical training labels."""
     if bins <= 1 or task not in data.task_means:
@@ -404,14 +527,24 @@ def main(argv: list[str] | None = None) -> int:
     sizes = {
         "split_protocol": data.split_protocol,
         "source_grouping": source_grouping,
+        # Half the rows carry no source identifier and calibration groups hold
+        # several correlated rows, so no unconditional finite-sample claim is
+        # made. In-distribution splits report empirical marginal coverage over
+        # the configured exchangeable unit; OOD splits break exchangeability by
+        # construction and report empirical coverage only.
         "conformal_guarantee": (
-            "finite_sample_marginal" if data.split_protocol == "composition_source"
+            f"empirical_marginal_coverage_over_{config.uncertainty.conformal_unit}_units"
+            if data.split_protocol == "composition_source"
             else "empirical_ood_only_nonexchangeable"
         ),
         "train": len(data.train.row_index),
         "validation": len(data.validation.row_index),
         "calibration": len(data.calibration.row_index),
         "test": len(data.test.row_index),
+        "test_protocol_target_rows": int(data.test.protocol_target.sum()),
+        "test_group_closure_rows": int(
+            len(data.test.row_index) - data.test.protocol_target.sum()
+        ),
         "elements": data.n_elements,
         "max_tokens": data.max_tokens,
         "descriptor_dim": data.descriptor_dim,
@@ -420,9 +553,17 @@ def main(argv: list[str] | None = None) -> int:
         "alloy_descriptor_auxiliary_targets": data.alloy_descriptor_columns,
         "alloy_descriptor_auxiliary_dim": len(data.alloy_descriptor_columns),
         "global_numeric_dim": data.global_state_schema.numeric_dim,
+        "global_numeric_columns": data.global_state_schema.numeric_columns,
+        "global_numeric_transforms": data.global_state_schema.numeric_transforms,
+        "global_indicator_features": data.global_state_schema.indicator_names,
         "global_categorical_cardinalities": data.global_state_schema.categorical_cardinalities,
+        "global_categorical_canonicalizers": (
+            data.global_state_schema.categorical_canonicalizers
+        ),
+        "global_categorical_train_vocabularies": (
+            data.global_state_schema.categorical_vocabularies
+        ),
         "active_tasks": data.active_tasks,
-        "source_grouping": source_grouping,
         "observed_labels": {
             name: {
                 partition_name: int((
@@ -438,6 +579,7 @@ def main(argv: list[str] | None = None) -> int:
             }
             for name in data.task_means
         },
+        "irreducible_label_noise": _irreducible_noise_floor(data),
     }
     if args.command == "inspect-data":
         print(json.dumps(sizes, indent=2))
@@ -454,6 +596,11 @@ def main(argv: list[str] | None = None) -> int:
     seed = config.training.seeds[0]
     result = train_ensemble(data, config)
     output = save_ensemble_artifacts(result, data, config, args.output)
+    # Recorded so inverse design can prove it is reusing the same rows, the same
+    # split and the same scalers rather than silently recalibrating.
+    (output / "data_fingerprint.json").write_text(
+        json.dumps(dataset_fingerprint(args.data, config.data), indent=2), encoding="utf-8"
+    )
     primary = config.data.primary_task
     _require_primary_partitions(data, primary)
     calibration, _ = calibrate_uncertainty(
@@ -528,8 +675,14 @@ def main(argv: list[str] | None = None) -> int:
         ).save(output / f"test_{primary}_calibrated_without_largest_group_metrics.json")
     (output / "evaluation_context.json").write_text(json.dumps({
         "split_protocol": data.split_protocol,
+        # Half the rows carry no source identifier and calibration groups hold
+        # several correlated rows, so no unconditional finite-sample claim is
+        # made. In-distribution splits report empirical marginal coverage over
+        # the configured exchangeable unit; OOD splits break exchangeability by
+        # construction and report empirical coverage only.
         "conformal_guarantee": (
-            "finite_sample_marginal" if data.split_protocol == "composition_source"
+            f"empirical_marginal_coverage_over_{config.uncertainty.conformal_unit}_units"
+            if data.split_protocol == "composition_source"
             else "empirical_ood_only_nonexchangeable"
         ),
         "primary_task": primary,
@@ -543,6 +696,9 @@ def main(argv: list[str] | None = None) -> int:
         ),
         "primary_calibration_status": calibration.status,
         "primary_calibration_n": calibration.sample_count,
+        "primary_calibration_unit": calibration.unit,
+        "primary_calibration_units": calibration.unit_count,
+        "decoder_relaxation_gap": _decoder_relaxation_gap(result.models[0], data),
         "primary_point_estimator": (
             "tail_aware_gate_between_q50_and_upper_quantile"
             if config.model.primary_uncertainty_mode == "cqr"

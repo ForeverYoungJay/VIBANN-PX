@@ -7,21 +7,35 @@ from VIBANN.model import VIBLayer, build_vibann
 from VIBANN.training import BetaController, _weights
 
 
-def test_masked_task_weights_ignore_missing_labels_and_preserve_scale():
+def _partition(alloy_descriptor_dim: int = 0) -> ArrayPartition:
     partition = object.__new__(ArrayPartition)
     object.__setattr__(partition, "sample_weight", np.ones(4, dtype=np.float32))
     object.__setattr__(
         partition,
         "task_masks",
         {
-            "hardness": np.array([1.0, 0.0, 1.0, 0.0], dtype=np.float32),
-            "Tg": np.zeros(4, dtype=np.float32),
+            "YS": np.array([1.0, 0.0, 1.0, 0.0], dtype=np.float32),
+            "UTS": np.zeros(4, dtype=np.float32),
         },
     )
-    weights = _weights(partition)
-    assert np.array_equal(weights["hardness"], [2.0, 0.0, 2.0, 0.0])
-    assert np.array_equal(weights["Tg"], np.zeros(4, dtype=np.float32))
+    object.__setattr__(
+        partition, "alloy_descriptors", np.zeros((4, alloy_descriptor_dim), dtype=np.float32)
+    )
+    object.__setattr__(partition, "alloy_descriptor_mask", np.ones(4, dtype=np.float32))
+    return partition
+
+
+def test_masked_task_weights_ignore_missing_labels_and_preserve_scale():
+    weights = _weights(_partition())
+    assert np.array_equal(weights["YS"], [2.0, 0.0, 2.0, 0.0])
+    assert np.array_equal(weights["UTS"], np.zeros(4, dtype=np.float32))
     assert np.array_equal(weights["composition"], np.ones(4, dtype=np.float32))
+    assert "alloy_descriptors" not in weights
+
+
+def test_alloy_descriptor_weights_appear_only_when_the_targets_exist():
+    weights = _weights(_partition(alloy_descriptor_dim=3))
+    assert np.array_equal(weights["alloy_descriptors"], np.ones(4, dtype=np.float32))
 
 
 def test_beta_controller_uses_epoch_mean_not_last_batch():
@@ -51,10 +65,13 @@ def test_heteroscedastic_multitask_model_runs_one_training_step():
         ModelConfig(token_dim=16, transformer_heads=4, transformer_ff_dim=32, chemical_latent_dim=3,
                     context_latent_dim=2, decoder_max_elements=4, dropout_rate=0.0),
         np.zeros((5, 8), dtype=np.float32),
+        primary_task="YS",
     )
     losses = {task: ("binary_crossentropy" if task == "P_glass" else "mse") for task in tasks}
-    losses["composition"] = "kullback_leibler_divergence"
-    model._hardness_loss_weight = 1.0
+    # Keras 3 exposes this loss as "kl_divergence"; the Keras 2 alias is gone.
+    losses["composition"] = "kl_divergence"
+    model._primary_task = "YS"
+    model._primary_loss_weight = 1.0
     model.compile(optimizer="adam", loss=losses)
     batch = 3
     inputs = {

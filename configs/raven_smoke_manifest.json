@@ -1,0 +1,24 @@
+{
+  "base_config": "configs/new_hea_dataset.json",
+  "experiments": {
+    "raven_smoke": {
+      "training": {
+        "epochs": 3,
+        "batch_size": 64,
+        "early_stopping_patience": 2,
+        "seeds": [1, 2],
+        "verbose": 2
+      },
+      "uncertainty": {
+        "backend": "deep_ensemble",
+        "evaluation_passes": 5,
+        "calibration_passes": 5
+      },
+      "design": {
+        "proposal_count": 200,
+        "candidate_count": 20,
+        "gradient_steps": 3
+      }
+    }
+  }
+}

@@ -13,7 +13,7 @@ from tensorflow import keras
 
 from .config import DesignConfig, SUPERVISED_TASKS, UncertaintyConfig
 from .data import PreparedData, composition_model_inputs, make_design_global_state, partition_model_inputs
-from .model import make_decoder, make_latent_encoder, set_mc_dropout
+from .model import make_decoder, make_latent_encoder, set_mc_dropout, set_yield_gradient_block
 from .uncertainty import (
     MultitaskCalibration, PredictiveDistribution, UncertaintyCalibration, ensemble_predict, mc_predict,
     predict_output_samples,
@@ -59,6 +59,19 @@ def _pareto_front(values: np.ndarray, epsilon: float = 1.0e-9) -> np.ndarray:
     return mask
 
 
+def robust_column_name(task: str, direction: str) -> str:
+    """Name of the conservative bound for an objective in a given direction.
+
+    A maximized property is judged by its lower confidence bound and a
+    minimized property by its upper confidence bound. Negating a lower bound
+    for a minimized property would reward optimistic candidates instead of
+    conservative ones.
+    """
+    if direction not in {"maximize", "minimize"}:
+        raise ValueError(f"Unknown objective direction '{direction}'.")
+    return f"{'lower' if direction == 'maximize' else 'upper'}_bound_{task}"
+
+
 def rank_multiobjective_table(
     table: pd.DataFrame,
     design: DesignConfig,
@@ -67,7 +80,8 @@ def rank_multiobjective_table(
     """Attach robust utilities, feasibility and the nondominated Pareto front."""
     ranked = table.copy()
     robust_columns = {
-        name: f"lower_bound_{name}" for name in ("YS", "UTS", "elongation")
+        name: robust_column_name(name, direction)
+        for name, direction in design.objective_directions.items()
     }
     objectives = [name for name, weight in design.objective_weights.items() if weight > 0.0]
     missing = [name for name in objectives if robust_columns.get(name) not in ranked]
@@ -79,6 +93,8 @@ def rank_multiobjective_table(
     for name in objectives:
         values = ranked[robust_columns[name]].to_numpy(dtype=np.float64)
         if design.objective_directions[name] == "minimize":
+            # The upper bound is already conservative; flip the sign so every
+            # column is "larger is better" for the shared dominance test.
             values = -values
         finite = values[np.isfinite(values)]
         centre = float(np.median(finite)) if finite.size else 0.0
@@ -182,6 +198,42 @@ def _hypervolume(points: np.ndarray, reference: np.ndarray) -> float:
     return float(volume)
 
 
+def _generation_quality_summary(
+    proposal_count: int,
+    valid: np.ndarray,
+    unique_count: int,
+    accepted_unique: np.ndarray,
+    novelty: np.ndarray,
+    novelty_threshold: float,
+    selected_count: int,
+) -> dict[str, float | int]:
+    """Compute auditable generation rates from aligned candidate masks."""
+    valid_mask = np.asarray(valid, dtype=bool).reshape(-1)
+    accepted_mask = np.asarray(accepted_unique, dtype=bool).reshape(-1)
+    novelty_values = np.asarray(novelty, dtype=np.float64).reshape(-1)
+    if proposal_count <= 0 or valid_mask.size != proposal_count:
+        raise ValueError("Generation validity mask must match a positive proposal count.")
+    if accepted_mask.size != unique_count or novelty_values.size != unique_count:
+        raise ValueError("Accepted and novelty arrays must match the unique candidate count.")
+    if unique_count <= 0:
+        raise ValueError("Generation metrics require at least one unique candidate.")
+    return {
+        "proposal_count": int(proposal_count),
+        "valid_count": int(valid_mask.sum()),
+        "validity_rate": float(valid_mask.mean()),
+        "unique_count": int(unique_count),
+        "uniqueness_rate": float(unique_count / proposal_count),
+        "accepted_unique_count": int(accepted_mask.sum()),
+        "accepted_unique_rate": float(accepted_mask.mean()),
+        "mean_novelty_distance_unique_pool": float(novelty_values.mean()),
+        "median_novelty_distance_unique_pool": float(np.median(novelty_values)),
+        "minimum_novelty_distance_unique_pool": float(novelty_values.min()),
+        "maximum_novelty_distance_unique_pool": float(novelty_values.max()),
+        "novelty_gate_pass_rate": float(np.mean(novelty_values >= novelty_threshold)),
+        "selected_count": int(selected_count),
+    }
+
+
 def design_quality_metrics(
     table: pd.DataFrame,
     compositions: np.ndarray,
@@ -196,8 +248,9 @@ def design_quality_metrics(
     references: list[float] = []
     reference_physical: dict[str, float] = {}
     for task in objectives:
-        sign = 1.0 if design.objective_directions[task] == "maximize" else -1.0
-        robust = table[f"lower_bound_{task}"].to_numpy(dtype=np.float64)
+        direction = design.objective_directions[task]
+        sign = 1.0 if direction == "maximize" else -1.0
+        robust = table[robust_column_name(task, direction)].to_numpy(dtype=np.float64)
         utilities.append(sign * (robust - data.task_means[task]) / data.task_scales[task])
         observed = data.train.task_targets[task][data.train.task_masks[task].astype(bool)]
         observed_utility = sign * np.asarray(observed, dtype=np.float64)
@@ -218,12 +271,30 @@ def design_quality_metrics(
         mean_pairwise = float(pairwise.mean())
     else:
         uniformity_cv = mean_pairwise = float("nan")
+    # A hypervolume of exactly zero is a legitimate outcome when the reference
+    # point dominates the whole front, but on its own it is indistinguishable
+    # from a broken computation and it makes every such ablation tie at 0. The
+    # contributing-point count and the per-objective shortfall say which it is.
+    reference_array = np.asarray(references, dtype=np.float64)
+    if len(front) and reference_array.size:
+        beats_reference = np.all(front > reference_array[None, :], axis=1)
+        shortfall = {
+            task: float(np.max(reference_array[index] - front[:, index]))
+            for index, task in enumerate(objectives)
+            if np.any(front[:, index] <= reference_array[index])
+        }
+    else:
+        beats_reference = np.zeros(len(front), dtype=bool)
+        shortfall = {}
     metrics: dict[str, object] = {
         "pareto_front_size": int(front_mask.sum()),
         "pareto_hypervolume_standardized": (
-            _hypervolume(front, np.asarray(references)) if objectives else float("nan")
+            _hypervolume(front, reference_array) if objectives else float("nan")
         ),
         "hypervolume_reference_physical": reference_physical,
+        "pareto_points_contributing_to_hypervolume": int(beats_reference.sum()),
+        "hypervolume_is_degenerate": bool(len(front) and not beats_reference.any()),
+        "hypervolume_shortfall_standardized": shortfall,
         "pareto_nearest_neighbor_cv": uniformity_cv,
         "pareto_mean_pairwise_distance_standardized": mean_pairwise,
     }
@@ -451,6 +522,7 @@ def sample_candidates(
         {
             f"predicted_{primary}": distribution.mean,
             f"lower_bound_{primary}": lower_bound,
+            f"upper_bound_{primary}": calibration.upper_bound(distribution),
             "latent_log_density": log_density,
             "novelty_distance": novelty,
             "accepted": accepted,
@@ -499,14 +571,16 @@ def sample_candidates(
             task_calibration = multitask_calibration.continuous.get(task)
             if task_calibration is not None:
                 table[f"lower_bound_{task}"] = task_calibration.lower_bound(values, sigma)
+                table[f"upper_bound_{task}"] = task_calibration.upper_bound(values, sigma)
         if task == "P_glass" and multitask_calibration is not None and multitask_calibration.probability:
             probability_calibration = multitask_calibration.probability
             table["P_glass_calibrated"] = probability_calibration.transform(values)
             table["P_glass_lower_bound"] = probability_calibration.lower_bound(values)
 
-    robust_columns: dict[str, str] = {primary: f"lower_bound_{primary}"}
-    if multitask_calibration is not None:
-        robust_columns.update({name: f"lower_bound_{name}" for name in ("UTS", "elongation")})
+    robust_columns: dict[str, str] = {
+        name: robust_column_name(name, direction)
+        for name, direction in design.objective_directions.items()
+    }
     objective_names = [name for name, weight in design.objective_weights.items() if weight > 0.0]
     unavailable: list[str] = []
     if primary in objective_names and calibration.status != "available":
@@ -533,21 +607,15 @@ def sample_candidates(
         ["pareto_optimal", "feasible", "multiobjective_score", "latent_log_density"],
         ascending=[False, False, False, False],
     )
-    generation_metrics: dict[str, float | int] = {
-        "proposal_count": proposal_total,
-        "valid_count": int(valid.sum()),
-        "validity_rate": float(valid.mean()),
-        "unique_count": unique_count,
-        "uniqueness_rate": float(unique_count / max(proposal_total, 1)),
-        "accepted_unique_count": int(accepted.sum()),
-        "accepted_unique_rate": float(accepted.mean()),
-        "mean_novelty_distance_unique_pool": float(novelty.mean()),
-        "median_novelty_distance_unique_pool": float(np.median(novelty)),
-        "minimum_novelty_distance_unique_pool": float(novelty.min()),
-        "maximum_novelty_distance_unique_pool": float(novelty.max()),
-        "novelty_gate_pass_rate": float(np.mean(novelty >= thresholds.novelty_distance)),
-        "selected_count": int(min(design.candidate_count, len(table))),
-    }
+    generation_metrics = _generation_quality_summary(
+        proposal_total,
+        valid,
+        unique_count,
+        accepted,
+        novelty,
+        thresholds.novelty_distance,
+        min(design.candidate_count, len(table)),
+    )
     quality_metrics = design_quality_metrics(
         table, composition, data, design, generation_metrics
     )
@@ -639,6 +707,10 @@ def refine_latents(
     ideal_point: tf.Tensor | None = None
     for member in members:
         set_mc_dropout(member, len(members) == 1)
+        # UTS = YS + gap. The training-time block on the YS branch would make the
+        # optimizer follow a gradient that omits YS while the forward value still
+        # contains it, so design must see the complete path.
+        set_yield_gradient_block(member, False)
     # The representative decoder remains deterministic. For an ensemble, the
     # stochasticity comes from independently fitted members, not MC dropout.
     set_mc_dropout(space.decoder, False)
@@ -666,6 +738,19 @@ def refine_latents(
                 left = tf.tile(element_index[:, :, None], (1, 1, width))
                 right = tf.tile(element_index[:, None, :], (1, width, 1))
                 edge_features = tf.gather_nd(edge_features_3d, tf.stack((left, right), axis=-1))
+                pair_mass = 4.0 * fractions_2d[:, :, None] * fractions_2d[:, None, :]
+                pair_mass *= 1.0 - tf.eye(
+                    width, batch_shape=tf.reshape(batch_size, (1,)), dtype=tf.float32
+                )
+                edge_features = tf.concat(
+                    [
+                        edge_features[..., :5],
+                        edge_features[..., 5:6] * pair_mass[..., None],
+                        edge_features[..., 6:7] * pair_mass[..., None],
+                        edge_features[..., 7:],
+                    ],
+                    axis=-1,
+                )
                 token_mask = fractions_2d > 0.0
                 token_inputs = {
                     "element_ids": element_ids,
@@ -703,21 +788,34 @@ def refine_latents(
                         primary_sigma = tf.sqrt(tf.maximum(
                             primary_epistemic + primary_aleatoric, 0.0
                         ))
-                        lower_quantile = None
+                        lower_quantile = upper_quantile = None
                     else:
                         primary_sigma = tf.sqrt(tf.maximum(primary_epistemic, 0.0))
                         lower_name = f"{primary_task}_q{int(round(50 * primary_alpha)):02d}"
+                        upper_name = (
+                            f"{primary_task}_q{int(round(100 * (1.0 - primary_alpha / 2.0))):02d}"
+                        )
                         lower_quantile = tf.reduce_mean(tf.stack([
                             tf.reshape(output[lower_name], (-1,)) * data.task_scales[primary_task]
+                            + data.task_means[primary_task] for output in outputs_for_objectives
+                        ]), axis=0)
+                        upper_quantile = tf.reduce_mean(tf.stack([
+                            tf.reshape(output[upper_name], (-1,)) * data.task_scales[primary_task]
                             + data.task_means[primary_task] for output in outputs_for_objectives
                         ]), axis=0)
                         if expand_cqr_with_epistemic:
                             z = NormalDist().inv_cdf(1.0 - primary_alpha / 2.0)
                             lower_quantile -= tf.cast(z, lower_quantile.dtype) * primary_sigma
+                            upper_quantile += tf.cast(z, upper_quantile.dtype) * primary_sigma
                     assert primary_calibration is not None
-                    robust_physical[primary_task] = primary_calibration.lower_bound_tensor(
-                        primary_mean, primary_sigma, lower_quantile
-                    )
+                    if design.objective_directions.get(primary_task, "maximize") == "minimize":
+                        robust_physical[primary_task] = primary_calibration.upper_bound_tensor(
+                            primary_mean, primary_sigma, upper_quantile
+                        )
+                    else:
+                        robust_physical[primary_task] = primary_calibration.lower_bound_tensor(
+                            primary_mean, primary_sigma, lower_quantile
+                        )
 
                 for task in auxiliary_required:
                     variance_name = f"{task}_log_variance"
@@ -739,12 +837,21 @@ def refine_latents(
                         )) for output in outputs_for_objectives
                     ]), axis=0)
                     item = multitask_calibration.continuous[task]  # validated above
-                    robust_scaled = task_mean - tf.cast(item.residual_quantile, task_mean.dtype) * tf.sqrt(
-                        tf.maximum(task_epistemic + task_aleatoric, 0.0)
-                    )
-                    robust_physical[task] = (
-                        robust_scaled * data.task_scales[task] + data.task_means[task]
-                    )
+                    task_sigma = tf.sqrt(tf.maximum(task_epistemic + task_aleatoric, 0.0))
+                    # Maximized properties are judged by their lower bound and
+                    # minimized properties by their upper bound, so both stay
+                    # conservative rather than optimistic. The physical floor is
+                    # applied in physical units, exactly as the ranking stage does.
+                    physical_mean = task_mean * data.task_scales[task] + data.task_means[task]
+                    physical_sigma = task_sigma * data.task_scales[task]
+                    if design.objective_directions.get(task, "maximize") == "minimize":
+                        robust_physical[task] = physical_mean + tf.cast(
+                            item.residual_quantile, physical_mean.dtype
+                        ) * physical_sigma
+                    else:
+                        robust_physical[task] = item.lower_bound_tensor(
+                            physical_mean, physical_sigma
+                        )
 
                 utility_columns: list[tf.Tensor] = []
                 for task in objective_names:
@@ -797,6 +904,7 @@ def refine_latents(
     finally:
         for member in members:
             set_mc_dropout(member, False)
+            set_yield_gradient_block(member, True)
     if design.minimum_constraints and np.any(~np.isfinite(best_score.numpy())):
         raise RuntimeError("Refinement found no feasible iterate for at least one candidate.")
     return best_latent.numpy().astype(np.float32)
@@ -830,6 +938,7 @@ def evaluate_compositions(
         {
             f"predicted_{primary}": distribution.mean,
             f"lower_bound_{primary}": calibration.lower_bound(distribution),
+            f"upper_bound_{primary}": calibration.upper_bound(distribution),
         }
     )
     table[f"{distribution.uncertainty_kind}_sigma_{primary}"] = distribution.standard_deviation
@@ -866,7 +975,9 @@ def evaluate_compositions(
         table[task] = values
         table[f"{task}_total_sigma"] = sigma
         if multitask_calibration is not None and task in multitask_calibration.continuous:
-            table[f"lower_bound_{task}"] = multitask_calibration.continuous[task].lower_bound(values, sigma)
+            task_calibration = multitask_calibration.continuous[task]
+            table[f"lower_bound_{task}"] = task_calibration.lower_bound(values, sigma)
+            table[f"upper_bound_{task}"] = task_calibration.upper_bound(values, sigma)
         if task == "P_glass" and multitask_calibration is not None and multitask_calibration.probability:
             table["P_glass_calibrated"] = multitask_calibration.probability.transform(values)
             table["P_glass_lower_bound"] = multitask_calibration.probability.lower_bound(values)

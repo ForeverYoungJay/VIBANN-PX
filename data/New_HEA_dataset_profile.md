@@ -33,8 +33,16 @@ The dataset contains no `HV`, indentation `Load`, `P_glass`, `Tg`, `Tx`, `Tl`,
 
 ## Context and metadata
 
-- `rolling_pct`, `T_anneal`, and `t_anneal` are used as numerical process state.
-- `process_route` is used as categorical process state where present (537 rows).
+- `rolling_pct`, `T_anneal`, and `t_anneal` have no true missing values. The
+  numerical process state is five-dimensional: standardized rolling percentage,
+  standardized annealing temperature, standardized `log1p` annealing duration,
+  `has_rolling`, and `has_anneal`. The former missingness indicators were constant
+  zero and have been removed.
+- `process_route` is present in 536 rows with 44 raw spellings. It is mapped to
+  eight physical families (`CAST`, `ARC_OR_INDUCTION_MELT`, `THERMOMECHANICAL`,
+  `SOLUTION_TREATED_WQ`, `SOLUTION_TREATED_OTHER_COOL`, `POWDER_METALLURGY`,
+  `HEAT_TREATED_OTHER`, and `OTHER`). Missing or train-unseen families use ID 0.
+  The raw 44-category representation is retained only as an ablation.
 - `phase` is complete and has ten observed combinations, led by FCC (368), BCC
   (272), BCC+HCP (181), and BCC+FCC (128). It is retained as metadata to avoid
   design-time target leakage.

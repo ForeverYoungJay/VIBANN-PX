@@ -6,6 +6,7 @@ __pycache__/
 .ruff_cache/
 *.egg-info/
 .git 2/
+data 2/
 outputs/
 attention_logs/
 *.keras

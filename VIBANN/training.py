@@ -13,7 +13,14 @@ from tensorflow import keras
 
 from .config import ExperimentConfig
 from .data import ArrayPartition, PreparedData, partition_model_inputs
-from .model import CUSTOM_OBJECTS, VIBLayer, build_vibann, load_mat2vec_embeddings, set_mc_dropout
+from .model import (
+    CUSTOM_OBJECTS,
+    VIBLayer,
+    build_vibann,
+    load_mat2vec_embeddings,
+    set_mc_dropout,
+    set_yield_gradient_block,
+)
 
 
 @dataclass(frozen=True)
@@ -218,6 +225,9 @@ def train_once(data: PreparedData, config: ExperimentConfig, seed: int) -> Train
         alloy_descriptor_dim=len(data.alloy_descriptor_columns),
     )
     set_mc_dropout(model, False)
+    # Fitting keeps the UTS head's YS branch blocked so UTS residuals cannot
+    # move the primary head. Only inverse design releases it.
+    set_yield_gradient_block(model, True)
     model._primary_task = config.data.primary_task
     model._primary_loss_weight = config.training.task_loss_weights[config.data.primary_task]
     model._task_loss_weights = dict(config.training.task_loss_weights)
@@ -376,6 +386,9 @@ def save_training_artifacts(
                 "numeric_columns": data.global_state_schema.numeric_columns,
                 "categorical_columns": data.global_state_schema.categorical_columns,
                 "categorical_vocabularies": data.global_state_schema.categorical_vocabularies,
+                "numeric_transforms": data.global_state_schema.numeric_transforms,
+                "indicator_names": data.global_state_schema.indicator_names,
+                "categorical_canonicalizers": data.global_state_schema.categorical_canonicalizers,
             },
             indent=2,
         ),

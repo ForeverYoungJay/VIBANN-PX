@@ -7,10 +7,12 @@ The test and calibration partitions are never consumed by model fitting.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable
+import hashlib
 import json
+import re
 
 import numpy as np
 import pandas as pd
@@ -19,6 +21,28 @@ from sklearn.model_selection import GroupShuffleSplit
 from sklearn.preprocessing import StandardScaler
 
 from .config import CONTINUOUS_TASKS, DataConfig
+
+
+def dataset_fingerprint(path: str | Path, config: DataConfig) -> dict[str, str]:
+    """Identify the exact dataset bytes and split-determining configuration.
+
+    Inverse design must reuse the partition the ensemble was fitted on. Both the
+    file contents and the full data configuration enter the fingerprint, because
+    changing either the rows or the seed/grouping/fraction settings changes the
+    calibration partition and would silently recalibrate on training rows.
+    """
+    source = Path(path)
+    if not source.is_file():
+        raise FileNotFoundError(f"Dataset does not exist: {source}")
+    digest = hashlib.sha256()
+    with source.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    payload = json.dumps(asdict(config), sort_keys=True, default=str).encode("utf-8")
+    return {
+        "dataset_sha256": digest.hexdigest(),
+        "data_config_sha256": hashlib.sha256(payload).hexdigest(),
+    }
 
 
 def task_columns(config: DataConfig) -> dict[str, str]:
@@ -47,10 +71,15 @@ class GlobalStateSchema:
     continuous_means: np.ndarray
     continuous_scales: np.ndarray
     categorical_vocabularies: tuple[tuple[str, ...], ...]
+    numeric_transforms: tuple[str, ...] = ()
+    indicator_names: tuple[str, ...] = ()
+    categorical_canonicalizers: tuple[str, ...] = ()
 
     @property
     def numeric_dim(self) -> int:
-        # The legacy indentation-load field is not part of HEA process context.
+        if self.numeric_transforms:
+            return len(self.numeric_columns) + len(self.indicator_names)
+        # Backward compatibility for artifacts created with per-column missing flags.
         return 2 * len(self.numeric_columns)
 
     @property
@@ -150,6 +179,9 @@ def load_preprocessing_artifacts(path: str | Path) -> PreprocessingArtifacts:
         continuous_means=payload["global_continuous_means"].astype(np.float32),
         continuous_scales=payload["global_continuous_scales"].astype(np.float32),
         categorical_vocabularies=tuple(tuple(values) for values in schema_raw["categorical_vocabularies"]),
+        numeric_transforms=tuple(schema_raw.get("numeric_transforms", ())),
+        indicator_names=tuple(schema_raw.get("indicator_names", ())),
+        categorical_canonicalizers=tuple(schema_raw.get("categorical_canonicalizers", ())),
     )
     return PreprocessingArtifacts(
         composition_columns=tuple(str(value) for value in payload["composition_columns"].tolist()),
@@ -238,34 +270,143 @@ def composition_model_inputs(
     }
 
 
+def canonicalize_process_route(value: object) -> str:
+    """Map free-text HEA processing descriptions to stable physical route families."""
+    if pd.isna(value) or not str(value).strip():
+        return ""  # Missing and genuinely unseen categories share reserved ID 0.
+    raw = str(value).strip()
+    text = re.sub(r"[^a-z0-9]+", " ", raw.lower()).strip()
+    tokens = set(text.split())
+    if (
+        any(term in text for term in ("powder", "sinter", "ball mill", "selective laser"))
+        or "sps" in tokens
+        or text == "pm"
+        or text.startswith("pm fc")
+    ):
+        return "POWDER_METALLURGY"
+    if any(term in text for term in ("wrought", "rolling", "rolled", "deformation", "hpt")) or (
+        {"cr", "hr"} & tokens
+    ):
+        return "THERMOMECHANICAL"
+    if "st wq" in text or "water quench" in text or "wq" in tokens:
+        return "SOLUTION_TREATED_WQ"
+    if (
+        "st ac" in text or "st fc" in text or "air cool" in text
+        or "furnace cool" in text or {"ac", "fc"} & tokens
+    ):
+        return "SOLUTION_TREATED_OTHER_COOL"
+    if any(term in text for term in ("anneal", "aneneal", "aged", "homogeni")) or (
+        text == "st" or "ht" in tokens or "an" in tokens
+    ):
+        return "HEAT_TREATED_OTHER"
+    if "arc melt" in text or "induction melt" in text:
+        return "ARC_OR_INDUCTION_MELT"
+    if any(term in text for term in ("cast", "solidified")):
+        return "CAST"
+    if text == "other":
+        return "OTHER"
+    return "OTHER"
+
+
+def _continuous_process_matrix(
+    frame: pd.DataFrame,
+    columns: tuple[str, ...],
+) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    values_by_column: dict[str, np.ndarray] = {}
+    for column in columns:
+        if column in frame:
+            values = pd.to_numeric(frame[column], errors="coerce").to_numpy(dtype=np.float64)
+        else:
+            values = np.full(len(frame), np.nan, dtype=np.float64)
+        values_by_column[column] = values
+    matrix = (
+        np.column_stack([values_by_column[column] for column in columns])
+        if columns else np.empty((len(frame), 0), dtype=np.float64)
+    )
+    return matrix, values_by_column
+
+
+def _transform_process_continuous(raw: np.ndarray, transforms: tuple[str, ...]) -> np.ndarray:
+    transformed = np.asarray(raw, dtype=np.float64).copy()
+    for index, transform in enumerate(transforms):
+        if transform == "identity":
+            continue
+        if transform != "log1p":
+            raise ValueError(f"Unsupported process transform: {transform}")
+        finite = np.isfinite(transformed[:, index])
+        if np.any(transformed[finite, index] < 0.0):
+            raise ValueError("log1p process features must be non-negative.")
+        transformed[finite, index] = np.log1p(transformed[finite, index])
+    return transformed
+
+
+def _process_indicators(
+    values: dict[str, np.ndarray],
+    names: tuple[str, ...],
+    count: int,
+) -> np.ndarray:
+    indicators: list[np.ndarray] = []
+    for name in names:
+        if name == "has_rolling":
+            rolling = values.get("rolling_pct", np.full(count, np.nan))
+            indicators.append((np.isfinite(rolling) & (rolling > 0.0)).astype(np.float32))
+        elif name == "has_anneal":
+            temperature = values.get("T_anneal", np.full(count, np.nan))
+            duration = values.get("t_anneal", np.full(count, np.nan))
+            indicators.append((
+                (np.isfinite(temperature) & (temperature > 298.0))
+                | (np.isfinite(duration) & (duration > 0.0))
+            ).astype(np.float32))
+        else:
+            raise ValueError(f"Unsupported process indicator: {name}")
+    return np.column_stack(indicators) if indicators else np.empty((count, 0), dtype=np.float32)
+
+
+def _categorical_process_values(
+    frame: pd.DataFrame,
+    column: str,
+    canonicalizer: str,
+) -> pd.Series:
+    if column not in frame:
+        return pd.Series([""] * len(frame), index=frame.index, dtype=object)
+    values = frame[column]
+    if canonicalizer == "process_route_family":
+        return values.map(canonicalize_process_route)
+    if canonicalizer not in {"", "identity"}:
+        raise ValueError(f"Unsupported categorical canonicalizer: {canonicalizer}")
+    return values.fillna("").astype(str).str.strip()
+
+
 def fit_global_state_schema(
     frame: pd.DataFrame,
     train_indices: np.ndarray,
     config: DataConfig,
 ) -> GlobalStateSchema:
-    continuous: list[np.ndarray] = []
-    for column in config.process_numeric_columns:
-        if column in frame:
-            continuous.append(pd.to_numeric(frame[column], errors="coerce").to_numpy(dtype=np.float64))
-        else:
-            continuous.append(np.full(len(frame), np.nan, dtype=np.float64))
-    raw = np.column_stack(continuous) if continuous else np.empty((len(frame), 0), dtype=np.float64)
+    numeric_columns = tuple(config.process_numeric_columns)
+    transforms = tuple(
+        "log1p" if column in config.process_log1p_columns else "identity"
+        for column in numeric_columns
+    )
+    raw, _ = _continuous_process_matrix(frame, numeric_columns)
+    transformed = _transform_process_continuous(raw, transforms)
     medians = np.zeros(raw.shape[1], dtype=np.float64)
     for column in range(raw.shape[1]):
-        observed = raw[train_indices, column]
+        observed = transformed[train_indices, column]
         observed = observed[np.isfinite(observed)]
         medians[column] = float(np.median(observed)) if observed.size else 0.0
-    filled = np.where(np.isfinite(raw), raw, medians[None, :])
+    filled = np.where(np.isfinite(transformed), transformed, medians[None, :])
     means = filled[train_indices].mean(axis=0) if raw.shape[1] else np.empty(0, dtype=np.float64)
     scales = filled[train_indices].std(axis=0) if raw.shape[1] else np.empty(0, dtype=np.float64)
     scales[scales < 1.0e-8] = 1.0
 
     vocabularies: list[tuple[str, ...]] = []
-    for column in config.process_categorical_columns:
-        if column not in frame:
-            vocabularies.append(tuple())
-            continue
-        values = frame.iloc[train_indices][column].dropna().astype(str)
+    canonicalizers = tuple(
+        "process_route_family"
+        if config.canonicalize_process_route and column == "process_route" else "identity"
+        for column in config.process_categorical_columns
+    )
+    for column, canonicalizer in zip(config.process_categorical_columns, canonicalizers):
+        values = _categorical_process_values(frame, column, canonicalizer).iloc[train_indices]
         values = values[values.str.len() > 0]
         vocabularies.append(tuple(sorted(values.unique().tolist())))
     return GlobalStateSchema(
@@ -276,6 +417,9 @@ def fit_global_state_schema(
         continuous_means=means.astype(np.float32),
         continuous_scales=scales.astype(np.float32),
         categorical_vocabularies=tuple(vocabularies),
+        numeric_transforms=transforms,
+        indicator_names=tuple(config.process_indicator_features),
+        categorical_canonicalizers=canonicalizers,
     )
 
 
@@ -283,31 +427,27 @@ def transform_global_state(
     frame: pd.DataFrame,
     schema: GlobalStateSchema,
 ) -> tuple[np.ndarray, np.ndarray]:
-    continuous: list[np.ndarray] = []
-    missing_flags: list[np.ndarray] = []
-    for column in schema.numeric_columns:
-        if column in frame:
-            values = pd.to_numeric(frame[column], errors="coerce").to_numpy(dtype=np.float64)
-        else:
-            values = np.full(len(frame), np.nan, dtype=np.float64)
-        continuous.append(values)
-        missing_flags.append((~np.isfinite(values)).astype(np.float32))
-    raw = np.column_stack(continuous) if continuous else np.empty((len(frame), 0), dtype=np.float64)
-    filled = np.where(np.isfinite(raw), raw, schema.continuous_medians[None, :])
+    raw, values_by_column = _continuous_process_matrix(frame, schema.numeric_columns)
+    transforms = schema.numeric_transforms or tuple("identity" for _ in schema.numeric_columns)
+    transformed = _transform_process_continuous(raw, transforms)
+    filled = np.where(np.isfinite(transformed), transformed, schema.continuous_medians[None, :])
     standardized = (filled - schema.continuous_means[None, :]) / schema.continuous_scales[None, :]
-    if missing_flags:
-        global_numeric = np.concatenate([standardized, np.column_stack(missing_flags)], axis=1)
+    if schema.numeric_transforms:
+        indicators = _process_indicators(values_by_column, schema.indicator_names, len(frame))
+        global_numeric = np.concatenate([standardized, indicators], axis=1)
     else:
-        global_numeric = standardized
+        missing_flags = (~np.isfinite(raw)).astype(np.float32)
+        global_numeric = np.concatenate([standardized, missing_flags], axis=1)
 
     categorical = np.zeros((len(frame), len(schema.categorical_columns)), dtype=np.int32)
-    for column_index, (column, vocabulary) in enumerate(
-        zip(schema.categorical_columns, schema.categorical_vocabularies)
+    canonicalizers = schema.categorical_canonicalizers or tuple(
+        "identity" for _ in schema.categorical_columns
+    )
+    for column_index, (column, vocabulary, canonicalizer) in enumerate(
+        zip(schema.categorical_columns, schema.categorical_vocabularies, canonicalizers)
     ):
-        if column not in frame:
-            continue
         lookup = {value: index + 1 for index, value in enumerate(vocabulary)}
-        values = frame[column]
+        values = _categorical_process_values(frame, column, canonicalizer)
         categorical[:, column_index] = [
             lookup.get(str(value), 0) if pd.notna(value) and str(value) else 0 for value in values
         ]
@@ -320,12 +460,34 @@ def make_design_global_state(
     process_conditions: dict[str, float | str],
     count: int,
 ) -> tuple[np.ndarray, np.ndarray]:
+    """Broadcast the requested design context to exactly ``count`` rows.
+
+    The row count is carried by an explicit index rather than by the column
+    values, so an empty ``process_conditions`` still yields ``count`` rows of
+    median-filled, missing-flagged context instead of an empty frame.
+    """
+    if count < 1:
+        raise ValueError(f"Design context needs at least one row, got count={count}.")
     schema = data.global_state_schema
+    unknown = sorted(
+        set(process_conditions).difference((*schema.numeric_columns, *schema.categorical_columns))
+    )
+    if unknown:
+        raise ValueError(
+            "design.process_conditions references columns that are not part of the global "
+            f"state schema: {unknown}"
+        )
     values: dict[str, list[float | str]] = {}
     for column in (*schema.numeric_columns, *schema.categorical_columns):
         if column in process_conditions:
             values[column] = [process_conditions[column]] * count
-    return transform_global_state(pd.DataFrame(values), schema)
+    frame = pd.DataFrame(values, index=np.arange(count))
+    numeric, categorical = transform_global_state(frame, schema)
+    if numeric.shape[0] != count or categorical.shape[0] != count:
+        raise RuntimeError(
+            f"Design context row count {numeric.shape[0]} does not match the requested {count}."
+        )
+    return numeric, categorical
 
 
 def _apply_configured_units(frame: pd.DataFrame, config: DataConfig) -> pd.DataFrame:
@@ -572,7 +734,8 @@ def load_element_descriptors(
     table = pd.read_csv(path)
     if config.descriptor_element_column not in table:
         raise ValueError(f"Descriptor table lacks '{config.descriptor_element_column}'.")
-    requested = tuple(config.descriptor_columns)
+    excluded = set(config.descriptor_exclude_columns)
+    requested = tuple(column for column in config.descriptor_columns if column not in excluded)
     missing_columns = [column for column in requested if column not in table]
     if missing_columns:
         raise ValueError(f"Descriptor table lacks columns: {missing_columns}")
@@ -582,13 +745,21 @@ def load_element_descriptors(
     missing_elements = [element for element in elements if element not in indexed.index]
     if missing_elements:
         raise ValueError(f"Descriptors are missing for elements: {missing_elements}")
-    matrix = indexed.loc[list(elements), list(requested)].to_numpy(dtype=np.float32)
-    if not np.isfinite(matrix).all():
+    raw_matrix = indexed.loc[list(elements), list(requested)].to_numpy(dtype=np.float64)
+    if not np.isfinite(raw_matrix).all():
         raise ValueError("Element descriptor table contains NaN or infinite values.")
+    matrix = raw_matrix.copy()
+    log_columns = set(config.descriptor_log_columns)
+    for index, column in enumerate(requested):
+        if column not in log_columns:
+            continue
+        if np.any(matrix[:, index] <= 0.0):
+            raise ValueError(f"Log-scaled element descriptor '{column}' must be strictly positive.")
+        matrix[:, index] = np.log(matrix[:, index])
     mean = matrix.mean(axis=0, keepdims=True)
     scale = matrix.std(axis=0, keepdims=True)
     scale[scale < 1.0e-8] = 1.0
-    return ((matrix - mean) / scale).astype(np.float32), matrix.astype(np.float32), requested
+    return ((matrix - mean) / scale).astype(np.float32), raw_matrix.astype(np.float32), requested
 
 
 def build_element_pair_features(
@@ -599,30 +770,45 @@ def build_element_pair_features(
 ) -> tuple[np.ndarray, tuple[str, ...]]:
     """Build directional physical edge features for every ordered element pair."""
     names = (
-        "abs_atomic_radius_difference",
+        "relative_metallic_radius_mismatch",
         "abs_electronegativity_difference",
-        "mixing_enthalpy",
+        "relative_shear_modulus_mismatch",
         "abs_vec_difference",
-        "melting_point_difference",
+        "mixing_enthalpy",
+        "composition_weighted_mixing_enthalpy",
+        "pair_fraction_mass",
         "cohesive_energy_difference",
+        "electronegativity_difference",
+        "melting_point_difference",
     )
     edge = np.zeros((len(elements), len(elements), len(names)), dtype=np.float32)
     if descriptor_columns != ("descriptor_placeholder",):
-        required = {"atomic_radius", "electronegativity", "vec", "melting_point", "cohesive_energy"}
+        required = {
+            "metallic_radius", "electronegativity", "shear_modulus", "vec",
+            "melting_point", "cohesive_energy",
+        }
         missing = sorted(required.difference(descriptor_columns))
         if missing:
             raise ValueError(f"Cannot construct physical edges; node descriptors are missing: {missing}")
         column_index = {name: descriptor_columns.index(name) for name in required}
-        radius = raw_descriptors[:, column_index["atomic_radius"]]
+        radius = raw_descriptors[:, column_index["metallic_radius"]]
         electronegativity = raw_descriptors[:, column_index["electronegativity"]]
+        shear = raw_descriptors[:, column_index["shear_modulus"]]
         vec = raw_descriptors[:, column_index["vec"]]
         melting = raw_descriptors[:, column_index["melting_point"]]
         cohesive = raw_descriptors[:, column_index["cohesive_energy"]]
-        edge[:, :, 0] = np.abs(radius[:, None] - radius[None, :])
+        edge[:, :, 0] = 2.0 * np.abs(radius[:, None] - radius[None, :]) / (
+            radius[:, None] + radius[None, :]
+        )
         edge[:, :, 1] = np.abs(electronegativity[:, None] - electronegativity[None, :])
+        edge[:, :, 2] = 2.0 * np.abs(shear[:, None] - shear[None, :]) / (
+            shear[:, None] + shear[None, :]
+        )
         edge[:, :, 3] = np.abs(vec[:, None] - vec[None, :])
-        edge[:, :, 4] = melting[:, None] - melting[None, :]
-        edge[:, :, 5] = cohesive[:, None] - cohesive[None, :]
+        edge[:, :, 7] = cohesive[:, None] - cohesive[None, :]
+        edge[:, :, 8] = electronegativity[:, None] - electronegativity[None, :]
+        if config.include_melting_point_edge:
+            edge[:, :, 9] = melting[:, None] - melting[None, :]
 
     if config.mixing_enthalpy_path is not None:
         pair_path = Path(config.mixing_enthalpy_path)
@@ -655,19 +841,30 @@ def build_element_pair_features(
                 if key not in lookup:
                     missing_pairs.append(f"{first}-{second}")
                     continue
-                edge[i, j, 2] = edge[j, i, 2] = lookup[key]
+                edge[i, j, 4] = edge[j, i, 4] = lookup[key]
         if missing_pairs and config.require_complete_mixing_enthalpy:
             preview = ", ".join(missing_pairs[:12])
             raise ValueError(f"Mixing enthalpy is missing for {len(missing_pairs)} pairs: {preview}")
 
     off_diagonal = ~np.eye(len(elements), dtype=bool)
-    for feature in range(edge.shape[-1]):
+    # Static channels use vocabulary-wide z-scores. Channel 5 deliberately
+    # preserves the physical zero of raw mixing enthalpy and is scaled only by
+    # sigma before it is multiplied by 4*x_i*x_j during tokenization. Channel 6
+    # is a unit template for the same composition-dependent operation.
+    raw_mixing = edge[:, :, 4].copy()
+    for feature in (0, 1, 2, 3, 4, 7, 8, 9):
         values = edge[:, :, feature][off_diagonal]
         scale = float(values.std())
         if scale > 1.0e-8:
             edge[:, :, feature] = (edge[:, :, feature] - float(values.mean())) / scale
         else:
             edge[:, :, feature] = 0.0
+    mixing_scale = float(raw_mixing[off_diagonal].std())
+    if config.use_composition_edge_terms and mixing_scale > 1.0e-8:
+        edge[:, :, 5] = raw_mixing / mixing_scale
+        edge[:, :, 6] = off_diagonal.astype(np.float32)
+    else:
+        edge[:, :, 5:7] = 0.0
     edge[np.arange(len(elements)), np.arange(len(elements)), :] = 0.0
     return edge.astype(np.float32), names
 
@@ -702,7 +899,12 @@ def tokenize_compositions(
         element_ids[row, :width] = order + 1  # zero is reserved for padding
         fractions[row, :width, 0] = composition[row, order]
         descriptors[row, :width] = descriptor_matrix[order]
-        edges[row, :width, :width] = element_edge_features[np.ix_(order, order)]
+        active_edges = element_edge_features[np.ix_(order, order)].copy()
+        pair_mass = 4.0 * np.outer(composition[row, order], composition[row, order])
+        np.fill_diagonal(pair_mass, 0.0)
+        active_edges[:, :, 5] *= pair_mass
+        active_edges[:, :, 6] *= pair_mass
+        edges[row, :width, :width] = active_edges
         mask[row, :width] = True
     return element_ids, fractions, descriptors, edges, mask
 
@@ -739,6 +941,50 @@ def _balanced_group_holdout(
 def _family_keys(composition: np.ndarray, columns: Iterable[str]) -> list[tuple[str, ...]]:
     names = np.asarray(tuple(columns), dtype=object)
     return [tuple(names[row > 1.0e-12].tolist()) for row in composition]
+
+
+def _protocol_test_mask(
+    composition: np.ndarray,
+    columns: tuple[str, ...],
+    frame: pd.DataFrame,
+    groups: np.ndarray,
+    config: DataConfig,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return a group-closed OOD test mask and the exact protocol-target mask."""
+    protocol = config.split_protocol
+    if protocol == "composition_source":
+        return None
+    row_mask = np.zeros(len(frame), dtype=bool)
+    if protocol == "leave_family_out":
+        if not config.holdout_family:
+            raise ValueError("leave_family_out requires data.holdout_family.")
+        target = set(config.holdout_family)
+        row_mask = np.asarray([set(key) == target for key in _family_keys(composition, columns)])
+    elif protocol == "leave_base_element_out":
+        element = config.holdout_base_element
+        if not element or element not in columns:
+            raise ValueError("leave_base_element_out requires a valid data.holdout_base_element.")
+        element_index = columns.index(element)
+        dominant = composition[:, element_index] >= composition.max(axis=1) - 1.0e-12
+        row_mask = dominant & (composition[:, element_index] >= config.base_element_min_fraction)
+    elif protocol == "leave_process_out":
+        column, value = config.holdout_process_column, config.holdout_process_value
+        if not column or value is None or column not in frame:
+            raise ValueError("leave_process_out requires an existing process column and holdout value.")
+        if config.canonicalize_process_route and column == "process_route":
+            family = canonicalize_process_route(value)
+            row_mask = frame[column].map(canonicalize_process_route).to_numpy() == family
+        else:
+            row_mask = frame[column].fillna("").astype(str).to_numpy() == str(value)
+    elif protocol == "temporal":
+        if config.temporal_column not in frame or config.temporal_cutoff is None:
+            raise ValueError("temporal split requires data.temporal_column and data.temporal_cutoff.")
+        years = pd.to_numeric(frame[config.temporal_column], errors="coerce").to_numpy()
+        row_mask = np.isfinite(years) & (years > config.temporal_cutoff)
+    heldout_groups = np.unique(groups[row_mask])
+    if heldout_groups.size == 0:
+        raise ValueError(f"Split protocol '{protocol}' selected no held-out groups.")
+    return np.isin(groups, heldout_groups), row_mask
 
 
 def _training_family_weights(
@@ -876,9 +1122,25 @@ def prepare_data(frame: pd.DataFrame, config: DataConfig = DataConfig()) -> Prep
     balance_labels = cluster.astype(np.int64) * (1 << len(task_columns(config))) + availability
     all_indices = np.arange(len(frame), dtype=np.int64)
 
-    development, test = _balanced_group_holdout(
-        all_indices, groups, balance_labels, config.test_fraction, config.seed, config.split_candidates
-    )
+    protocol_selection = _protocol_test_mask(composition, columns, frame, groups, config)
+    protocol_target = np.ones(len(frame), dtype=bool)
+    if protocol_selection is None:
+        development, test = _balanced_group_holdout(
+            all_indices,
+            groups,
+            balance_labels,
+            config.test_fraction,
+            config.seed,
+            config.split_candidates,
+        )
+    else:
+        protocol_mask, protocol_target = protocol_selection
+        test = all_indices[protocol_mask]
+        development = all_indices[~protocol_mask]
+        if np.unique(groups[development]).size < 6:
+            raise ValueError(
+                "OOD holdout leaves too few development groups for train/validation/calibration."
+            )
     fit_pool, calibration = _balanced_group_holdout(
         development,
         groups,
@@ -974,7 +1236,7 @@ def prepare_data(frame: pd.DataFrame, config: DataConfig = DataConfig()) -> Prep
             sample_weight=weights[index],
             row_index=index,
             group=groups[index],
-            protocol_target=np.ones(len(index), dtype=np.float32),
+            protocol_target=protocol_target[index].astype(np.float32),
         )
 
     return PreparedData(

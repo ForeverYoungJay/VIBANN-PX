@@ -51,6 +51,9 @@ class DataConfig:
     delta_tx_consistency_tolerance: float = 5.0
     process_numeric_columns: tuple[str, ...] = ("rolling_pct", "T_anneal", "t_anneal")
     process_categorical_columns: tuple[str, ...] = ("process_route",)
+    process_log1p_columns: tuple[str, ...] = ("t_anneal",)
+    process_indicator_features: tuple[str, ...] = ("has_rolling", "has_anneal")
+    canonicalize_process_route: bool = True
     test_fraction: float = 0.20
     calibration_fraction: float = 0.20
     validation_fraction: float = 0.20
@@ -99,6 +102,19 @@ class DataConfig:
         "crystal_hcp",
         "crystal_other",
     )
+    descriptor_log_columns: tuple[str, ...] = (
+        "heat_of_fusion",
+        "shear_modulus",
+        "elastic_modulus",
+        "first_ionization_energy",
+        "bulk_modulus",
+        "atomic_weight",
+        "density",
+        "dipole_polarizability",
+    )
+    descriptor_exclude_columns: tuple[str, ...] = ()
+    use_composition_edge_terms: bool = True
+    include_melting_point_edge: bool = True
     family_frequency_weighting: bool = True
     family_weight_overrides: dict[str, float] = field(default_factory=dict)
     weight_min: float = 0.25
@@ -120,10 +136,22 @@ class ModelConfig:
     transformer_layers: int = 2
     transformer_ff_dim: int = 256
     edge_bias_hidden_dim: int = 64
-    global_hidden_dim: int = 64
-    categorical_embedding_dim: int = 12
+    global_hidden_dim: int = 16
+    categorical_embedding_dim: int = 4
     mat2vec_path: str | None = None
     element_embedding_trainable: bool = True
+    fraction_representation: str = "f3"
+    fraction_feature_dim: int = 32
+    fraction_pe_resolution: float = 100.0
+    fraction_pe_base: float = 50.0
+    # Normalizer of the F3 log channel: log(x) / log(epsilon) is mapped onto
+    # [0, 1]. 1e-8 wasted the resolution this channel exists for -- real HEA
+    # fractions then occupied only 46% of the range, and the 5-95% bulk 15%.
+    # 1e-4 lifts those to 92.5% and 30% while staying safely below the smallest
+    # observed fraction (2e-4), so nothing saturates. Ablation: fraction_log_epsilon_1e8.
+    fraction_log_epsilon: float = 1.0e-4
+    token_fusion: str = "gated_sum"
+    token_gate_balance_weight: float = 1.0e-3
     decoder_active_elements: int | None = None  # legacy alias for decoder_max_elements
     decoder_min_elements: int = 1
     decoder_max_elements: int = 8
@@ -185,6 +213,15 @@ class UncertaintyConfig:
     lcb_z: float = 1.645
     sigma_epsilon: float = 1.0e-6
     minimum_calibration_labels: int = 20
+    # Rows sharing a composition or literature source are not independent draws.
+    # "group" gives each connected calibration group one conservative score;
+    # "row" reproduces the classical row-level quantile for ablation.
+    conformal_unit: str = "group"
+    # The prediction heads are softplus-based and the loader rejects negative
+    # labels, so clamping calibrated lower bounds at zero removes a region no
+    # observation can occupy. Coverage is preserved; width and LCB stop being
+    # dominated by an impossible range. Disable only for the ablation.
+    enforce_physical_bounds: bool = True
     minimum_calibration_positives: int = 5
     minimum_calibration_negatives: int = 5
     probability_calibration: str = "isotonic"
@@ -261,12 +298,82 @@ class ExperimentConfig:
         }
         if self.data.split_protocol not in split_protocols:
             errors.append(f"data.split_protocol must be one of {sorted(split_protocols)}")
+        if self.data.split_protocol == "leave_family_out" and not self.data.holdout_family:
+            errors.append("leave_family_out requires data.holdout_family")
+        if self.data.split_protocol == "leave_base_element_out" and not self.data.holdout_base_element:
+            errors.append("leave_base_element_out requires data.holdout_base_element")
+        if self.data.split_protocol == "leave_process_out" and (
+            not self.data.holdout_process_column or self.data.holdout_process_value is None
+        ):
+            errors.append(
+                "leave_process_out requires data.holdout_process_column and holdout_process_value"
+            )
+        if self.data.split_protocol == "temporal" and self.data.temporal_cutoff is None:
+            errors.append("temporal split requires data.temporal_cutoff")
         if not 0.0 < self.data.base_element_min_fraction <= 1.0:
             errors.append("data.base_element_min_fraction must be in (0, 1]")
         if any(value <= 0.0 for value in self.data.family_weight_overrides.values()):
             errors.append("data.family_weight_overrides values must be positive")
+        unknown_log_columns = set(self.data.process_log1p_columns).difference(
+            self.data.process_numeric_columns
+        )
+        if unknown_log_columns:
+            errors.append(
+                "data.process_log1p_columns must be process numeric columns: "
+                + ", ".join(sorted(unknown_log_columns))
+            )
+        allowed_indicators = {"has_rolling", "has_anneal"}
+        unknown_indicators = set(self.data.process_indicator_features).difference(allowed_indicators)
+        if unknown_indicators:
+            errors.append(
+                "unsupported data.process_indicator_features: "
+                + ", ".join(sorted(unknown_indicators))
+            )
+        indicator_dependencies = {
+            "has_rolling": {"rolling_pct"},
+            "has_anneal": {"T_anneal", "t_anneal"},
+        }
+        for indicator in self.data.process_indicator_features:
+            missing_dependencies = indicator_dependencies.get(indicator, set()).difference(
+                self.data.process_numeric_columns
+            )
+            if missing_dependencies:
+                errors.append(
+                    f"data.process_indicator_features '{indicator}' requires numeric columns: "
+                    + ", ".join(sorted(missing_dependencies))
+                )
+        unknown_log_columns = set(self.data.descriptor_log_columns).difference(
+            self.data.descriptor_columns
+        )
+        if unknown_log_columns:
+            errors.append(
+                "data.descriptor_log_columns must be selected descriptor columns: "
+                + ", ".join(sorted(unknown_log_columns))
+            )
+        unknown_exclusions = set(self.data.descriptor_exclude_columns).difference(
+            self.data.descriptor_columns
+        )
+        if unknown_exclusions:
+            errors.append(
+                "data.descriptor_exclude_columns must be selected descriptor columns: "
+                + ", ".join(sorted(unknown_exclusions))
+            )
+        if set(self.data.descriptor_exclude_columns) == set(self.data.descriptor_columns):
+            errors.append("data.descriptor_exclude_columns cannot remove every descriptor")
         if self.model.composition_encoder not in {"element_transformer", "composition_mlp"}:
             errors.append("model.composition_encoder must be element_transformer or composition_mlp")
+        if self.model.fraction_representation not in {"f0", "f1", "f2", "f3"}:
+            errors.append("model.fraction_representation must be one of f0, f1, f2, f3")
+        if self.model.fraction_feature_dim < 2:
+            errors.append("model.fraction_feature_dim must be at least 2")
+        if self.model.fraction_pe_resolution <= 0.0 or self.model.fraction_pe_base <= 1.0:
+            errors.append("fraction PE resolution must be positive and base must exceed 1")
+        if not 0.0 < self.model.fraction_log_epsilon < 1.0:
+            errors.append("model.fraction_log_epsilon must be in (0, 1)")
+        if self.model.token_fusion not in {"gated_sum", "weighted_sum", "concat"}:
+            errors.append("model.token_fusion must be gated_sum, weighted_sum, or concat")
+        if self.model.token_gate_balance_weight < 0.0:
+            errors.append("model.token_gate_balance_weight must be non-negative")
         if not isinstance(self.model.use_vib, bool) or not isinstance(self.model.factorized_latent, bool):
             errors.append("model.use_vib and model.factorized_latent must be boolean")
         if self.model.decoder_type not in {"sparse_simplex", "softmax"}:
@@ -360,6 +467,8 @@ class ExperimentConfig:
             errors.append("uncertainty.probability_calibration must be isotonic or platt")
         if self.uncertainty.minimum_calibration_labels < 2:
             errors.append("uncertainty.minimum_calibration_labels must be at least 2")
+        if self.uncertainty.conformal_unit not in {"row", "group"}:
+            errors.append("uncertainty.conformal_unit must be 'row' or 'group'")
         if self.uncertainty.mondrian_bins < 1:
             errors.append("uncertainty.mondrian_bins must be positive")
         if self.uncertainty.evaluation_bins < 1:
@@ -387,6 +496,18 @@ class ExperimentConfig:
             errors.append("at least one design objective weight must be positive")
         if any(value not in {"maximize", "minimize"} for value in self.design.objective_directions.values()):
             errors.append("design objective directions must be maximize or minimize")
+        # A "minimum" constraint is only meaningful for a maximized property.
+        # A minimized property is judged by its upper bound, so bounding it from
+        # below would be the opposite of a conservative requirement.
+        minimized_constraints = sorted(
+            task for task in self.design.minimum_constraints
+            if self.design.objective_directions.get(task, "maximize") == "minimize"
+        )
+        if minimized_constraints:
+            errors.append(
+                "design.minimum_constraints cannot target minimized objectives: "
+                + ", ".join(minimized_constraints)
+            )
         design_tasks = {
             task for task, weight in self.design.objective_weights.items() if weight > 0.0
         }.union(self.design.minimum_constraints)
@@ -414,12 +535,15 @@ class ExperimentConfig:
     def load(cls, path: str | Path) -> "ExperimentConfig":
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
         data = dict(raw.get("data", {}))
-        if "descriptor_columns" in data:
-            data["descriptor_columns"] = tuple(data["descriptor_columns"])
-        if "process_numeric_columns" in data:
-            data["process_numeric_columns"] = tuple(data["process_numeric_columns"])
-        if "process_categorical_columns" in data:
-            data["process_categorical_columns"] = tuple(data["process_categorical_columns"])
+        for key in ("descriptor_columns", "descriptor_log_columns", "descriptor_exclude_columns"):
+            if key in data:
+                data[key] = tuple(data[key])
+        for key in (
+            "process_numeric_columns", "process_categorical_columns",
+            "process_log1p_columns", "process_indicator_features",
+        ):
+            if key in data:
+                data[key] = tuple(data[key])
         if "element_columns" in data and data["element_columns"] is not None:
             data["element_columns"] = tuple(data["element_columns"])
         if "metadata_columns" in data:

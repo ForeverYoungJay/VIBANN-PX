@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "vibann-px"
 version = "0.1.0"
-description = "Modular uncertainty-aware inverse design for metallic glasses"
+description = "Modular uncertainty-aware inverse design for high-entropy alloy strength"
 requires-python = ">=3.11,<3.13"
 dependencies = [
   "numpy>=2.0,<2.3",
@@ -29,3 +29,6 @@ packages = ["VIBANN"]
 [tool.ruff]
 line-length = 110
 target-version = "py311"
+# legacy/ holds the pre-refactor single-file hardness study. It is kept for
+# provenance only: it is not installed, imported, linted, or tested.
+exclude = ["legacy"]

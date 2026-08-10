@@ -92,6 +92,54 @@ class EvaluationReport:
         output.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
 
 
+def irreducible_label_noise(
+    model_inputs: np.ndarray,
+    targets: dict[str, np.ndarray],
+    masks: dict[str, np.ndarray],
+    decimals: int = 6,
+) -> dict[str, dict[str, float | int]]:
+    """Error floor implied by rows the model cannot tell apart.
+
+    Some records share every model input (composition and process context) yet
+    carry different labels. No model of these inputs can separate them, so the
+    best achievable error is the spread inside each such group. Reporting this
+    floor keeps later metrics honest: it is the level at which a lower test
+    error would mean memorized row identity rather than learned chemistry.
+    """
+    keys = np.round(np.asarray(model_inputs, dtype=np.float64), decimals)
+    _, group_ids = np.unique(keys, axis=0, return_inverse=True)
+    summary: dict[str, dict[str, float | int]] = {}
+    for task, values in targets.items():
+        observed = np.asarray(masks[task], dtype=bool).reshape(-1)
+        actual = np.asarray(values, dtype=np.float64).reshape(-1)
+        absolute: list[np.ndarray] = []
+        squared: list[np.ndarray] = []
+        spreads: list[float] = []
+        conflicting_rows = 0
+        for group in np.unique(group_ids[observed]):
+            selected = actual[observed & (group_ids == group)]
+            if selected.size < 2 or np.ptp(selected) == 0.0:
+                continue
+            conflicting_rows += int(selected.size)
+            spreads.append(float(np.ptp(selected)))
+            absolute.append(np.abs(selected - np.median(selected)))
+            squared.append(np.square(selected - selected.mean()))
+        total = int(observed.sum())
+        if total == 0:
+            continue
+        summary[task] = {
+            "observed_labels": total,
+            "conflicting_groups": len(spreads),
+            "conflicting_labels": conflicting_rows,
+            "max_label_spread": max(spreads) if spreads else 0.0,
+            "mae_floor": float(np.concatenate(absolute).sum() / total) if absolute else 0.0,
+            "rmse_floor": (
+                float(np.sqrt(np.concatenate(squared).sum() / total)) if squared else 0.0
+            ),
+        }
+    return summary
+
+
 def regression_metrics(observed: np.ndarray, predicted: np.ndarray) -> RegressionMetrics:
     y = np.asarray(observed, dtype=np.float64).reshape(-1)
     p = np.asarray(predicted, dtype=np.float64).reshape(-1)

@@ -104,137 +104,6 @@ class DeterministicLatent(keras.layers.Layer):
 
 
 @keras.utils.register_keras_serializable(package="VIBANN")
-class HardnessCurveLayer(keras.layers.Layer):
-    """Positive, continuous indentation-size-effect power-law curve."""
-
-    def __init__(
-        self,
-        hardness_mean: float,
-        hardness_scale: float,
-        exponent_min: float = 0.01,
-        exponent_max: float = 1.50,
-        **kwargs: Any,
-    ):
-        super().__init__(**kwargs)
-        self.hardness_mean = float(hardness_mean)
-        self.hardness_scale = float(hardness_scale)
-        self.exponent_min = float(exponent_min)
-        self.exponent_max = float(exponent_max)
-        self.parameter_head = keras.layers.Dense(3, name="parameters")
-
-    def call(self, latent: tf.Tensor, load_raw: tf.Tensor) -> tuple[tf.Tensor, tf.Tensor]:
-        raw = self.parameter_head(latent)
-        scale = tf.cast(self.hardness_scale, raw.dtype)
-        asymptote = tf.nn.softplus(raw[:, 0:1]) * scale
-        amplitude = tf.nn.softplus(raw[:, 1:2]) * scale
-        exponent = self.exponent_min + (self.exponent_max - self.exponent_min) * tf.nn.sigmoid(raw[:, 2:3])
-        load = tf.maximum(tf.cast(load_raw, raw.dtype), tf.cast(1.0e-6, raw.dtype))
-        hardness_hv = asymptote + amplitude * tf.pow(load, -exponent)
-        hardness_scaled = (hardness_hv - self.hardness_mean) / scale
-        parameters = tf.concat([asymptote, amplitude, exponent], axis=-1)
-        return hardness_scaled, parameters
-
-    def get_config(self) -> dict[str, Any]:
-        return {
-            **super().get_config(),
-            "hardness_mean": self.hardness_mean,
-            "hardness_scale": self.hardness_scale,
-            "exponent_min": self.exponent_min,
-            "exponent_max": self.exponent_max,
-        }
-
-
-@keras.utils.register_keras_serializable(package="VIBANN")
-class HardnessQuantileCurveLayer(keras.layers.Layer):
-    """Globally non-crossing, positive and load-monotone ISE quantile curves."""
-
-    def __init__(self, hardness_mean: float, hardness_scale: float, quantiles: tuple[float, ...],
-                 exponent_min: float = 0.01, exponent_max: float = 1.50, **kwargs: Any):
-        super().__init__(**kwargs)
-        self.hardness_mean = float(hardness_mean)
-        self.hardness_scale = float(hardness_scale)
-        self.quantiles = tuple(float(value) for value in quantiles)
-        self.exponent_min = float(exponent_min)
-        self.exponent_max = float(exponent_max)
-        self.parameter_head = keras.layers.Dense(2 * len(self.quantiles) + 1, name="parameters")
-
-    def call(self, latent: tf.Tensor, load_raw: tf.Tensor) -> tuple[tf.Tensor, ...]:
-        raw = self.parameter_head(latent)
-        count = len(self.quantiles)
-        scale = tf.cast(self.hardness_scale, raw.dtype)
-        # The first curve is positive; cumulative positive coefficient gaps make
-        # every later curve larger at every positive load.
-        asymptote_steps = tf.nn.softplus(raw[:, :count]) * scale
-        amplitude_steps = tf.nn.softplus(raw[:, count:2 * count]) * scale
-        if count > 1:
-            gap_multiplier = tf.concat([
-                tf.ones((1,), dtype=raw.dtype), tf.fill((count - 1,), tf.cast(0.05, raw.dtype))
-            ], axis=0)
-            asymptote_steps *= gap_multiplier[None, :]
-            amplitude_steps *= gap_multiplier[None, :]
-        asymptotes = tf.cumsum(asymptote_steps, axis=-1)
-        amplitudes = tf.cumsum(amplitude_steps, axis=-1)
-        exponent = self.exponent_min + (self.exponent_max - self.exponent_min) * tf.nn.sigmoid(
-            raw[:, -1:]
-        )
-        load = tf.maximum(tf.cast(load_raw, raw.dtype), tf.cast(1.0e-6, raw.dtype))
-        physical = asymptotes + amplitudes * tf.pow(load, -exponent)
-        scaled = (physical - self.hardness_mean) / scale
-        parameters = tf.concat([asymptotes, amplitudes, exponent], axis=-1)
-        return tuple(tf.expand_dims(scaled[:, index], -1) for index in range(count)) + (parameters,)
-
-    def get_config(self) -> dict[str, Any]:
-        return {**super().get_config(), "hardness_mean": self.hardness_mean,
-                "hardness_scale": self.hardness_scale, "quantiles": self.quantiles,
-                "exponent_min": self.exponent_min, "exponent_max": self.exponent_max}
-
-
-@keras.utils.register_keras_serializable(package="VIBANN")
-class HardnessPointWithinBand(keras.layers.Layer):
-    """Tail-adaptive point curve structurally bounded by two quantile curves."""
-
-    def __init__(self, quantile_count: int, lower_index: int, upper_index: int, **kwargs: Any):
-        super().__init__(**kwargs)
-        self.quantile_count = int(quantile_count)
-        self.lower_index = int(lower_index)
-        self.upper_index = int(upper_index)
-        self.gate = keras.layers.Dense(1, activation="sigmoid", name="gate")
-
-    def call(
-        self, inputs: tuple[tf.Tensor, tf.Tensor, tf.Tensor, tf.Tensor]
-    ) -> tuple[tf.Tensor, tf.Tensor]:
-        latent, lower_curve, upper_curve, quantile_parameters = inputs
-        # The point loss trains only this gate. Direct gradients into the
-        # quantile curves or their shared representation would contaminate the
-        # pinball estimands by rewarding an artificially shifted/widened band.
-        gate = self.gate(tf.stop_gradient(latent))
-        lower_curve = tf.stop_gradient(lower_curve)
-        upper_curve = tf.stop_gradient(upper_curve)
-        quantile_parameters = tf.stop_gradient(quantile_parameters)
-        point_curve = lower_curve + gate * (upper_curve - lower_curve)
-        asymptotes = quantile_parameters[:, :self.quantile_count]
-        amplitudes = quantile_parameters[:, self.quantile_count:2 * self.quantile_count]
-        exponent = quantile_parameters[:, -1:]
-        point_asymptote = asymptotes[:, self.lower_index:self.lower_index + 1] + gate * (
-            asymptotes[:, self.upper_index:self.upper_index + 1]
-            - asymptotes[:, self.lower_index:self.lower_index + 1]
-        )
-        point_amplitude = amplitudes[:, self.lower_index:self.lower_index + 1] + gate * (
-            amplitudes[:, self.upper_index:self.upper_index + 1]
-            - amplitudes[:, self.lower_index:self.lower_index + 1]
-        )
-        return point_curve, tf.concat([point_asymptote, point_amplitude, exponent], axis=-1)
-
-    def get_config(self) -> dict[str, Any]:
-        return {
-            **super().get_config(),
-            "quantile_count": self.quantile_count,
-            "lower_index": self.lower_index,
-            "upper_index": self.upper_index,
-        }
-
-
-@keras.utils.register_keras_serializable(package="VIBANN")
 class PositiveQuantileHead(keras.layers.Layer):
     """Positive, globally non-crossing quantiles for a static material property."""
 
@@ -372,20 +241,33 @@ class OrderedStrengthHead(keras.layers.Layer):
 
 @keras.utils.register_keras_serializable(package="VIBANN")
 class UltimateStrengthAboveYieldHead(keras.layers.Layer):
-    """Predict UTS while structurally enforcing UTS >= a supplied YS value."""
+    """Predict UTS while structurally enforcing UTS >= a supplied YS value.
 
-    def __init__(self, task_means: dict[str, float], task_scales: dict[str, float], **kwargs: Any):
+    ``block_yield_gradient`` separates two different needs that must not share
+    one setting. During fitting it is ``True`` so that UTS supervision cannot
+    move the primary YS point head. During differentiable inverse design it
+    must be ``False``: the forward value is ``UTS = YS + gap``, so a permanent
+    ``stop_gradient`` would let the optimizer see only the gap branch and walk
+    an incomplete gradient. Use :func:`set_yield_gradient_block` to toggle it.
+    """
+
+    def __init__(
+        self,
+        task_means: dict[str, float],
+        task_scales: dict[str, float],
+        block_yield_gradient: bool = True,
+        **kwargs: Any,
+    ):
         super().__init__(**kwargs)
         self.task_means = {key: float(task_means[key]) for key in ("YS", "UTS")}
         self.task_scales = {key: float(task_scales[key]) for key in ("YS", "UTS")}
+        self.block_yield_gradient = bool(block_yield_gradient)
         self.gap = keras.layers.Dense(1, name="gap")
 
     def call(self, inputs: tuple[tf.Tensor, tf.Tensor]) -> tf.Tensor:
         latent, ys_scaled = inputs
-        # UTS supervision must not move the primary YS point head. The forward
-        # relation remains exact, while shared representation learning still
-        # occurs through the independent UTS gap branch.
-        ys_scaled = tf.stop_gradient(ys_scaled)
+        if self.block_yield_gradient:
+            ys_scaled = tf.stop_gradient(ys_scaled)
         ys_physical = ys_scaled * self.task_scales["YS"] + self.task_means["YS"]
         reference = max(
             self.task_means["UTS"] - self.task_means["YS"],
@@ -402,6 +284,7 @@ class UltimateStrengthAboveYieldHead(keras.layers.Layer):
             **super().get_config(),
             "task_means": self.task_means,
             "task_scales": self.task_scales,
+            "block_yield_gradient": self.block_yield_gradient,
         }
 
 
@@ -682,6 +565,86 @@ class ZeroInputAnchor(keras.layers.Layer):
 
 
 @keras.utils.register_keras_serializable(package="VIBANN")
+class FractionFeatureEncoder(keras.layers.Layer):
+    """Encode elemental fractions for controlled F0--F3 comparisons."""
+
+    def __init__(
+        self,
+        representation: str = "f3",
+        feature_dim: int = 32,
+        pe_resolution: float = 100.0,
+        pe_base: float = 50.0,
+        log_epsilon: float = 1.0e-4,
+        **kwargs: Any,
+    ):
+        super().__init__(**kwargs)
+        self.representation = str(representation).lower()
+        self.feature_dim = int(feature_dim)
+        self.pe_resolution = float(pe_resolution)
+        self.pe_base = float(pe_base)
+        self.log_epsilon = float(log_epsilon)
+        if self.representation not in {"f0", "f1", "f2", "f3"}:
+            raise ValueError("representation must be one of f0, f1, f2, f3")
+        if self.feature_dim < 2:
+            raise ValueError("feature_dim must be at least 2")
+        if self.pe_resolution <= 0.0 or self.pe_base <= 1.0:
+            raise ValueError("pe_resolution must be positive and pe_base must exceed 1")
+        if not 0.0 < self.log_epsilon < 1.0:
+            raise ValueError("log_epsilon must be in (0, 1)")
+        self.mlp_hidden: keras.layers.Dense | None = None
+        self.mlp_output: keras.layers.Dense | None = None
+        if self.representation == "f1":
+            self.mlp_hidden = keras.layers.Dense(
+                self.feature_dim, activation="gelu", name="mlp_hidden"
+            )
+            self.mlp_output = keras.layers.Dense(
+                self.feature_dim, activation="gelu", name="mlp_output"
+            )
+
+    def _sinusoidal_encoding(self, position: tf.Tensor, dimension: int) -> tf.Tensor:
+        dtype = position.dtype
+        channel = tf.cast(tf.range(dimension), dtype)
+        exponent = 2.0 * tf.floor(channel / 2.0) / tf.cast(dimension, dtype)
+        denominator = tf.pow(tf.cast(self.pe_base, dtype), exponent)
+        angle = position * tf.cast(self.pe_resolution, dtype) / denominator
+        even = tf.equal(tf.math.floormod(tf.range(dimension), 2), 0)
+        return tf.where(even, tf.sin(angle), tf.cos(angle))
+
+    def call(self, fractions: tf.Tensor) -> tf.Tensor:
+        fractions = tf.cast(fractions, self.compute_dtype)
+        epsilon = tf.cast(self.log_epsilon, fractions.dtype)
+        safe = tf.clip_by_value(fractions, epsilon, tf.cast(1.0, fractions.dtype))
+        raw = tf.concat([fractions, tf.math.log(safe)], axis=-1)
+        active = tf.cast(fractions > 0.0, fractions.dtype)
+        if self.representation == "f0":
+            return raw * active
+        if self.representation == "f1":
+            if self.mlp_hidden is None or self.mlp_output is None:
+                raise RuntimeError("F1 fraction MLP was not initialized")
+            return self.mlp_output(self.mlp_hidden(raw)) * active
+        if self.representation == "f2":
+            return self._sinusoidal_encoding(fractions, self.feature_dim) * active
+
+        linear_dim = self.feature_dim // 2
+        log_dim = self.feature_dim - linear_dim
+        log_position = tf.math.log(safe) / tf.math.log(epsilon)
+        log_position = tf.clip_by_value(log_position, 0.0, 1.0)
+        linear_pe = self._sinusoidal_encoding(fractions, linear_dim)
+        log_pe = self._sinusoidal_encoding(log_position, log_dim)
+        return tf.concat([linear_pe, log_pe], axis=-1) * active
+
+    def get_config(self) -> dict[str, Any]:
+        return {
+            **super().get_config(),
+            "representation": self.representation,
+            "feature_dim": self.feature_dim,
+            "pe_resolution": self.pe_resolution,
+            "pe_base": self.pe_base,
+            "log_epsilon": self.log_epsilon,
+        }
+
+
+@keras.utils.register_keras_serializable(package="VIBANN")
 class ElementTokenFusion(keras.layers.Layer):
     """Fuse element embedding, fraction features, and physical descriptors."""
 
@@ -692,6 +655,13 @@ class ElementTokenFusion(keras.layers.Layer):
         embedding_dim: int,
         embedding_trainable: bool = True,
         embedding_initializer: keras.initializers.Initializer | str = "glorot_uniform",
+        fraction_representation: str = "f3",
+        fraction_feature_dim: int = 32,
+        fraction_pe_resolution: float = 100.0,
+        fraction_pe_base: float = 50.0,
+        fraction_log_epsilon: float = 1.0e-4,
+        fusion_strategy: str = "concat",
+        gate_balance_weight: float = 0.0,
         **kwargs: Any,
     ):
         super().__init__(**kwargs)
@@ -700,6 +670,17 @@ class ElementTokenFusion(keras.layers.Layer):
         self.embedding_dim = int(embedding_dim)
         self.embedding_trainable = bool(embedding_trainable)
         self.embedding_initializer = keras.initializers.get(embedding_initializer)
+        self.fraction_representation = str(fraction_representation)
+        self.fraction_feature_dim = int(fraction_feature_dim)
+        self.fraction_pe_resolution = float(fraction_pe_resolution)
+        self.fraction_pe_base = float(fraction_pe_base)
+        self.fraction_log_epsilon = float(fraction_log_epsilon)
+        self.fusion_strategy = str(fusion_strategy)
+        self.gate_balance_weight = float(gate_balance_weight)
+        if self.fusion_strategy not in {"gated_sum", "weighted_sum", "concat"}:
+            raise ValueError("fusion_strategy must be gated_sum, weighted_sum, or concat")
+        if self.gate_balance_weight < 0.0:
+            raise ValueError("gate_balance_weight must be non-negative")
         self.embedding = keras.layers.Embedding(
             input_dim=self.vocabulary_size + 1,
             output_dim=self.embedding_dim,
@@ -708,17 +689,100 @@ class ElementTokenFusion(keras.layers.Layer):
             mask_zero=True,
             name="element_embedding",
         )
-        self.fusion_projection = keras.layers.Dense(self.token_dim, activation="gelu", name="fusion_projection")
+        self.fraction_encoder = FractionFeatureEncoder(
+            representation=self.fraction_representation,
+            feature_dim=self.fraction_feature_dim,
+            pe_resolution=self.fraction_pe_resolution,
+            pe_base=self.fraction_pe_base,
+            log_epsilon=self.fraction_log_epsilon,
+            name="fraction_encoder",
+        )
+        self.fusion_projection: keras.layers.Dense | None = None
+        self.element_projection: keras.layers.Dense | None = None
+        self.fraction_projection: keras.layers.Dense | None = None
+        self.descriptor_projection: keras.layers.Dense | None = None
+        self.branch_fusion_logits: tf.Variable | None = None
+        self.token_gate: keras.layers.Dense | None = None
+        if self.fusion_strategy == "concat":
+            self.fusion_projection = keras.layers.Dense(
+                self.token_dim, activation="gelu", name="fusion_projection"
+            )
+        else:
+            self.element_projection = keras.layers.Dense(
+                self.token_dim, activation="gelu", name="element_projection"
+            )
+            self.fraction_projection = keras.layers.Dense(
+                self.token_dim, activation="gelu", name="fraction_projection"
+            )
+            self.descriptor_projection = keras.layers.Dense(
+                self.token_dim, activation="gelu", name="descriptor_projection"
+            )
+            if self.fusion_strategy == "weighted_sum":
+                self.branch_fusion_logits = self.add_weight(
+                    name="branch_fusion_logits",
+                    shape=(3,),
+                    initializer="zeros",
+                    trainable=True,
+                )
+            else:
+                self.token_gate = keras.layers.Dense(
+                    3,
+                    kernel_initializer="zeros",
+                    bias_initializer="zeros",
+                    name="token_gate",
+                )
         self.normalization = keras.layers.LayerNormalization(name="token_normalization")
 
     def call(self, inputs: tuple[tf.Tensor, tf.Tensor, tf.Tensor]) -> tf.Tensor:
         element_ids, fractions, descriptors = inputs
         embedding = self.embedding(element_ids)
-        fraction_features = tf.concat(
-            [fractions, tf.math.log(tf.maximum(fractions, tf.cast(1.0e-8, fractions.dtype)))], axis=-1
+        fraction_features = self.fraction_encoder(fractions)
+        if self.fusion_strategy == "concat":
+            if self.fusion_projection is None:
+                raise RuntimeError("Concat fusion projection was not initialized")
+            fused = tf.concat([embedding, fraction_features, descriptors], axis=-1)
+            return self.normalization(self.fusion_projection(fused))
+
+        if (
+            self.element_projection is None
+            or self.fraction_projection is None
+            or self.descriptor_projection is None
+        ):
+            raise RuntimeError("Weighted token fusion branches were not initialized")
+        projected = [
+            self.element_projection(embedding),
+            self.fraction_projection(fraction_features),
+            self.descriptor_projection(descriptors),
+        ]
+        branches = tf.stack(projected, axis=2)
+        if self.fusion_strategy == "weighted_sum":
+            if self.branch_fusion_logits is None:
+                raise RuntimeError("Global branch fusion logits were not initialized")
+            weights = tf.nn.softmax(tf.cast(self.branch_fusion_logits, branches.dtype))
+            fused = tf.reduce_sum(branches * weights[None, None, :, None], axis=2)
+            return self.normalization(fused)
+
+        if self.token_gate is None:
+            raise RuntimeError("Per-token fusion gate was not initialized")
+        gate_inputs = tf.concat(
+            [
+                *projected,
+                tf.cast(fractions, projected[0].dtype),
+            ],
+            axis=-1,
         )
-        fused = tf.concat([embedding, fraction_features, descriptors], axis=-1)
-        return self.normalization(self.fusion_projection(fused))
+        weights = tf.nn.softmax(self.token_gate(gate_inputs), axis=-1)
+        if self.gate_balance_weight > 0.0:
+            active = tf.cast(element_ids != 0, weights.dtype)
+            denominator = tf.maximum(tf.reduce_sum(active), tf.cast(1.0, weights.dtype))
+            mean_weights = tf.reduce_sum(weights * active[:, :, None], axis=(0, 1)) / denominator
+            uniform_kl = tf.reduce_sum(
+                mean_weights * tf.math.log(tf.maximum(3.0 * mean_weights, 1.0e-8))
+            )
+            uniform_kl = tf.maximum(uniform_kl, tf.cast(0.0, uniform_kl.dtype))
+            self.add_loss(tf.cast(self.gate_balance_weight, uniform_kl.dtype) * uniform_kl)
+        fused = tf.reduce_sum(branches * weights[:, :, :, None], axis=2)
+        return self.normalization(fused)
 
     def get_config(self) -> dict[str, Any]:
         return {
@@ -728,6 +792,13 @@ class ElementTokenFusion(keras.layers.Layer):
             "embedding_dim": self.embedding_dim,
             "embedding_trainable": self.embedding_trainable,
             "embedding_initializer": keras.initializers.serialize(self.embedding_initializer),
+            "fraction_representation": self.fraction_representation,
+            "fraction_feature_dim": self.fraction_feature_dim,
+            "fraction_pe_resolution": self.fraction_pe_resolution,
+            "fraction_pe_base": self.fraction_pe_base,
+            "fraction_log_epsilon": self.fraction_log_epsilon,
+            "fusion_strategy": self.fusion_strategy,
+            "gate_balance_weight": self.gate_balance_weight,
         }
 
 
@@ -974,6 +1045,28 @@ def load_mat2vec_embeddings(
     return matrix
 
 
+def set_yield_gradient_block(model: keras.Model, active: bool) -> int:
+    """Toggle the UTS head's ``stop_gradient`` on its YS input branch.
+
+    Keep it active while fitting so UTS residuals cannot move the primary YS
+    head. Switch it off for differentiable inverse design so that the gradient
+    of ``UTS = YS + gap`` contains both terms, matching the forward value.
+    Returns the number of heads that were toggled.
+    """
+    count, stack, visited = 0, list(model.layers), set()
+    while stack:
+        layer = stack.pop()
+        if id(layer) in visited:
+            continue
+        visited.add(id(layer))
+        if isinstance(layer, UltimateStrengthAboveYieldHead):
+            layer.block_yield_gradient = bool(active)
+            count += 1
+        if isinstance(layer, keras.Model):
+            stack.extend(layer.layers)
+    return count
+
+
 def set_mc_dropout(model: keras.Model, active: bool) -> int:
     count, stack, visited = 0, list(model.layers), set()
     while stack:
@@ -1052,6 +1145,13 @@ def build_vibann(
             embedding_dim=embedding_matrix.shape[1],
             embedding_trainable=config.element_embedding_trainable,
             embedding_initializer=initializer,
+            fraction_representation=config.fraction_representation,
+            fraction_feature_dim=config.fraction_feature_dim,
+            fraction_pe_resolution=config.fraction_pe_resolution,
+            fraction_pe_base=config.fraction_pe_base,
+            fraction_log_epsilon=config.fraction_log_epsilon,
+            fusion_strategy=config.token_fusion,
+            gate_balance_weight=config.token_gate_balance_weight,
             name="element_token_fusion",
         )((element_ids, fractions, descriptors))
         attention_edge_features = edge_features
@@ -1115,7 +1215,6 @@ def build_vibann(
             task_means[primary_task], task_scales[primary_task], config.primary_quantiles,
             name=f"{primary_task}_quantiles",
         )(primary_hidden)
-        quantile_parameters = quantile_result[-1]
         quantile_outputs = quantile_result[:-1]
         for quantile, output in zip(config.primary_quantiles, quantile_outputs):
             auxiliary_outputs[f"{primary_task}_q{int(round(100 * quantile)):02d}"] = output
@@ -1279,12 +1378,6 @@ def make_context_encoder(model: keras.Model) -> keras.Model:
     return keras.Model(inputs, model.get_layer("vib_context").output, name="context_encoder")
 
 
-def make_hardness_parameter_model(model: keras.Model) -> keras.Model:
-    layer_output = model.get_layer("hardness").output
-    parameters = layer_output[-1] if isinstance(layer_output, (tuple, list)) else layer_output[1]
-    return keras.Model(model.input, parameters, name="hardness_curve_parameters")
-
-
 def make_decoder(model: keras.Model) -> keras.Model:
     latent_dim = int(model.get_layer("vib_chemical").latent_dim)
     latent = keras.Input((latent_dim,), name="latent_input")
@@ -1329,9 +1422,6 @@ CUSTOM_OBJECTS = {
     "FixedScale": FixedScale,
     "VIBLayer": VIBLayer,
     "DeterministicLatent": DeterministicLatent,
-    "HardnessCurveLayer": HardnessCurveLayer,
-    "HardnessQuantileCurveLayer": HardnessQuantileCurveLayer,
-    "HardnessPointWithinBand": HardnessPointWithinBand,
     "PositiveQuantileHead": PositiveQuantileHead,
     "PrimaryPointWithinBand": PrimaryPointWithinBand,
     "PositivePhysicalHead": PositivePhysicalHead,
@@ -1344,6 +1434,7 @@ CUSTOM_OBJECTS = {
     "SoftmaxSimplexDecoder": SoftmaxSimplexDecoder,
     "CompositionVectorizer": CompositionVectorizer,
     "ZeroInputAnchor": ZeroInputAnchor,
+    "FractionFeatureEncoder": FractionFeatureEncoder,
     "ElementTokenFusion": ElementTokenFusion,
     "GlobalStateEncoder": GlobalStateEncoder,
     "PhysicalEdgeMultiHeadAttention": PhysicalEdgeMultiHeadAttention,

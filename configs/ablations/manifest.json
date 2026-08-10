@@ -1,43 +1,132 @@
 {
   "base_config": "configs/new_hea_dataset.json",
   "experiments": {
-    "full_model": {},
+    "full_model": {
+      "model": {
+        "fraction_representation": "f3"
+      }
+    },
+    "fraction_f0_raw": {
+      "model": {
+        "fraction_representation": "f0"
+      }
+    },
+    "fraction_f1_mlp": {
+      "model": {
+        "fraction_representation": "f1"
+      }
+    },
+    "fraction_f2_linear_pe": {
+      "model": {
+        "fraction_representation": "f2"
+      }
+    },
+    "concat_token_fusion": {
+      "model": {
+        "token_fusion": "concat"
+      }
+    },
+    "global_weighted_token_fusion": {
+      "model": {
+        "token_fusion": "weighted_sum"
+      }
+    },
+    "no_descriptor_log_transform": {
+      "data": {
+        "descriptor_log_columns": []
+      }
+    },
+    "physics27_descriptors": {
+      "data": {
+        "descriptor_exclude_columns": [
+          "atomic_number", "atomic_weight", "period", "group", "pettifor_number"
+        ]
+      }
+    },
+    "static_physical_edges": {
+      "data": {
+        "use_composition_edge_terms": false
+      }
+    },
+    "no_melting_point_edge": {
+      "data": {
+        "include_melting_point_edge": false
+      }
+    },
     "composition_mlp": {
-      "model": {"composition_encoder": "composition_mlp"}
+      "model": {
+        "composition_encoder": "composition_mlp"
+      }
     },
     "deterministic_latent": {
-      "model": {"use_vib": false}
+      "model": {
+        "use_vib": false
+      }
     },
     "single_latent": {
-      "model": {"factorized_latent": false}
+      "model": {
+        "factorized_latent": false
+      }
     },
     "softmax_decoder": {
-      "model": {"decoder_type": "softmax"}
+      "model": {
+        "decoder_type": "softmax"
+      }
     },
     "mc_dropout": {
-      "training": {"seeds": [1]},
-      "uncertainty": {"backend": "mc_dropout"}
+      "training": {
+        "seeds": [
+          1
+        ]
+      },
+      "uncertainty": {
+        "backend": "mc_dropout"
+      }
     },
     "no_process_context": {
-      "model": {"use_process_context": false}
+      "model": {
+        "use_process_context": false
+      }
+    },
+    "numeric_process_only": {
+      "data": {
+        "process_categorical_columns": []
+      }
+    },
+    "raw_process_route_categories": {
+      "data": {
+        "canonicalize_process_route": false
+      }
     },
     "no_disentanglement_penalty": {
-      "model": {"disentangle_weight": 0.0}
+      "model": {
+        "disentangle_weight": 0.0
+      }
     },
     "gaussian_primary_uq": {
-      "model": {"primary_uncertainty_mode": "gaussian_nll"}
+      "model": {
+        "primary_uncertainty_mode": "gaussian_nll"
+      }
     },
     "global_conformal": {
-      "uncertainty": {"mondrian_bins": 1}
+      "uncertainty": {
+        "mondrian_bins": 1
+      }
     },
     "no_physical_edge_bias": {
-      "model": {"use_physical_edge_bias": false}
+      "model": {
+        "use_physical_edge_bias": false
+      }
     },
     "no_tail_aware_primary_loss": {
-      "training": {"use_tail_aware_primary_loss": false}
+      "training": {
+        "use_tail_aware_primary_loss": false
+      }
     },
     "no_alloy_descriptor_supervision": {
-      "training": {"alloy_descriptor_loss_weight": 0.0}
+      "training": {
+        "alloy_descriptor_loss_weight": 0.0
+      }
     },
     "single_task_ys": {
       "training": {
@@ -49,14 +138,37 @@
         }
       },
       "design": {
-        "objective_weights": {"YS": 1.0, "UTS": 0.0, "elongation": 0.0}
+        "objective_weights": {
+          "YS": 1.0,
+          "UTS": 0.0,
+          "elongation": 0.0
+        }
       }
     },
     "no_family_frequency_weighting": {
-      "data": {"family_frequency_weighting": false}
+      "data": {
+        "family_frequency_weighting": false
+      }
     },
     "weighted_sum_refinement": {
-      "design": {"refinement_scalarization": "weighted_sum"}
+      "design": {
+        "refinement_scalarization": "weighted_sum"
+      }
+    },
+    "row_conformal": {
+      "uncertainty": {
+        "conformal_unit": "row"
+      }
+    },
+    "fraction_log_epsilon_1e8": {
+      "model": {
+        "fraction_log_epsilon": 1e-08
+      }
+    },
+    "unclamped_physical_bounds": {
+      "uncertainty": {
+        "enforce_physical_bounds": false
+      }
     }
   }
 }

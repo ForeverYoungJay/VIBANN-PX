@@ -26,6 +26,9 @@
     "group_by_source": true,
     "process_numeric_columns": ["rolling_pct", "T_anneal", "t_anneal"],
     "process_categorical_columns": ["process_route"],
+    "process_log1p_columns": ["t_anneal"],
+    "process_indicator_features": ["has_rolling", "has_anneal"],
+    "canonicalize_process_route": true,
     "column_units": {"T_anneal": "K", "t_anneal": "min"},
     "simplex_tolerance": 0.02,
     "max_tokens": 10,
@@ -41,10 +44,23 @@
       "magnetic_moment", "period", "group", "crystal_fcc", "crystal_bcc",
       "crystal_hcp", "crystal_other"
     ],
+    "descriptor_log_columns": [
+      "heat_of_fusion", "shear_modulus", "elastic_modulus", "first_ionization_energy",
+      "bulk_modulus", "atomic_weight", "density", "dipole_polarizability"
+    ],
+    "descriptor_exclude_columns": [],
+    "use_composition_edge_terms": true,
+    "include_melting_point_edge": true,
     "split_candidates": 128,
     "seed": 1
   },
   "model": {
+    "mat2vec_path": "data/mat2vec.csv",
+    "fraction_representation": "f3",
+    "token_fusion": "gated_sum",
+    "token_gate_balance_weight": 0.001,
+    "global_hidden_dim": 16,
+    "categorical_embedding_dim": 4,
     "primary_uncertainty_mode": "cqr",
     "primary_quantiles": [0.05, 0.10, 0.50, 0.90, 0.95],
     "primary_point_upper_quantile": 0.95,

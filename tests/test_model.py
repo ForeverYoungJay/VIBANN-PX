@@ -1,20 +1,25 @@
 import numpy as np
+import pytest
 import tensorflow as tf
 
 from VIBANN.config import ModelConfig
 from VIBANN.model import (
-    HardnessCurveLayer,
+    FractionFeatureEncoder,
     PhysicalEdgeMultiHeadAttention,
+    PositiveQuantileHead,
     SparseSimplexDecoder,
+    UltimateStrengthAboveYieldHead,
     build_vibann,
     load_mat2vec_embeddings,
     make_chemical_encoder,
     make_context_encoder,
     make_decoder,
-    make_hardness_parameter_model,
     make_pair_attention_extractor,
     set_mc_dropout,
+    set_yield_gradient_block,
 )
+
+PRIMARY = "YS"
 
 
 def _task_stats():
@@ -24,8 +29,29 @@ def _task_stats():
     )
     means = {name: 0.0 for name in names}
     scales = {name: 1.0 for name in names}
-    means["hardness"], scales["hardness"] = 1000.0, 200.0
+    means["YS"], scales["YS"] = 600.0, 300.0
+    means["UTS"], scales["UTS"] = 900.0, 400.0
+    means["elongation"], scales["elongation"] = 20.0, 15.0
     return means, scales
+
+
+def _config(**overrides) -> ModelConfig:
+    base = dict(
+        chemical_latent_dim=4, context_latent_dim=2, token_dim=32,
+        transformer_ff_dim=64, dropout_rate=0.2,
+    )
+    base.update(overrides)
+    return ModelConfig(**base)
+
+
+def _build(config: ModelConfig, alloy_descriptor_dim: int = 0):
+    means, scales = _task_stats()
+    return build_vibann(
+        6, 6, 12, 6, 8, (3, 4), means, scales, config,
+        np.zeros((7, 16), dtype=np.float32),
+        primary_task=PRIMARY,
+        alloy_descriptor_dim=alloy_descriptor_dim,
+    )
 
 
 def _inputs(batch=3, elements=6, descriptor_dim=12):
@@ -41,22 +67,115 @@ def _inputs(batch=3, elements=6, descriptor_dim=12):
     }
 
 
+def test_fraction_representations_have_expected_shapes_and_mask_padding():
+    fractions = tf.constant([[[0.5], [0.1], [0.0]]], dtype=tf.float32)
+    expected_dimensions = {"f0": 2, "f1": 32, "f2": 32, "f3": 32}
+    for representation, dimension in expected_dimensions.items():
+        encoded = FractionFeatureEncoder(representation, feature_dim=32)(fractions)
+        assert encoded.shape == (1, 3, dimension)
+        assert np.isfinite(encoded.numpy()).all()
+        assert np.allclose(encoded.numpy()[:, 2], 0.0)
+
+    raw = FractionFeatureEncoder("f0", feature_dim=32)(fractions).numpy()
+    assert np.allclose(raw[0, :2, 0], [0.5, 0.1])
+    assert np.allclose(raw[0, :2, 1], np.log([0.5, 0.1]))
+
+
+def test_log_fraction_encoding_uses_most_of_its_dynamic_range():
+    """The log channel exists to resolve minor constituents.
+
+    With the previous 1e-8 normalizer, real HEA fractions occupied under half of
+    the available range. The default must keep realistic compositions spread out
+    while staying below the smallest observed fraction so nothing saturates.
+    """
+    encoder = FractionFeatureEncoder("f3", feature_dim=32)
+    assert encoder.log_epsilon == pytest.approx(1.0e-4)
+    smallest_observed = 2.0e-4
+    assert encoder.log_epsilon < smallest_observed
+
+    position = lambda x: np.log(x) / np.log(encoder.log_epsilon)  # noqa: E731
+    assert position(1.0) == pytest.approx(0.0)
+    assert position(smallest_observed) < 1.0  # no saturation
+    assert position(smallest_observed) - position(0.999) > 0.9
+
+    # Two fractions an order of magnitude apart must stay clearly separated.
+    encoded = encoder(tf.constant([[[0.30], [0.03]]], dtype=tf.float32)).numpy()
+    assert np.linalg.norm(encoded[0, 0] - encoded[0, 1]) > 1.0
+
+
+def test_fraction_pe_is_continuous_and_differentiable_for_inverse_design():
+    for representation in ("f2", "f3"):
+        fractions = tf.Variable([[[0.55], [0.30], [0.15]]], dtype=tf.float32)
+        encoder = FractionFeatureEncoder(representation, feature_dim=32)
+        with tf.GradientTape() as tape:
+            encoded = encoder(fractions)
+            objective = tf.reduce_sum(encoded)
+        gradient = tape.gradient(objective, fractions)
+        assert gradient is not None
+        assert np.isfinite(gradient.numpy()).all()
+        assert np.any(np.abs(gradient.numpy()) > 1.0e-6)
+
+
+def test_all_fraction_representations_build_full_model():
+    inputs = _inputs(batch=1)
+    for representation in ("f0", "f1", "f2", "f3"):
+        model = _build(_config(fraction_representation=representation, dropout_rate=0.0))
+        assert model(inputs, training=False)[PRIMARY].shape == (1, 1)
+
+
+def test_weighted_token_fusion_projects_each_branch_and_normalizes_weights():
+    config = _config(token_dim=32, token_fusion="weighted_sum", dropout_rate=0.0)
+    model = _build(config)
+    model(_inputs(batch=1), training=False)
+    fusion = model.get_layer("element_token_fusion")
+    assert fusion.element_projection.kernel.shape[-1] == config.token_dim
+    assert fusion.fraction_projection.kernel.shape[-1] == config.token_dim
+    assert fusion.descriptor_projection.kernel.shape[-1] == config.token_dim
+    weights = tf.nn.softmax(fusion.branch_fusion_logits).numpy()
+    assert np.allclose(weights, np.full(3, 1.0 / 3.0))
+    assert np.isclose(weights.sum(), 1.0)
+
+
+def test_gated_token_fusion_starts_uniform_and_varies_per_token_after_update():
+    config = _config(token_dim=32, token_fusion="gated_sum", dropout_rate=0.0)
+    model = _build(config)
+    inputs = _inputs(batch=1)
+    model(inputs, training=False)
+    fusion = model.get_layer("element_token_fusion")
+    assert fusion.token_gate is not None
+    gate_input_dim = fusion.token_gate.kernel.shape[0]
+    initial = tf.nn.softmax(fusion.token_gate(tf.zeros((1, 2, gate_input_dim))), axis=-1)
+    assert np.allclose(initial.numpy(), np.full((1, 2, 3), 1.0 / 3.0))
+    kernel = np.zeros(fusion.token_gate.kernel.shape, dtype=np.float32)
+    kernel[-1] = np.array([2.0, -1.0, 0.0], dtype=np.float32)
+    fusion.token_gate.kernel.assign(kernel)
+    probe = np.zeros((1, 2, gate_input_dim), dtype=np.float32)
+    probe[0, :, -1] = [0.1, 0.9]
+    updated = tf.nn.softmax(fusion.token_gate(probe), axis=-1).numpy()
+    assert not np.allclose(updated[:, 0], updated[:, 1])
+
+
+def test_legacy_concat_token_fusion_still_builds():
+    model = _build(_config(token_fusion="concat", dropout_rate=0.0))
+    assert model(_inputs(batch=1), training=False)[PRIMARY].shape == (1, 1)
+
+
 def test_model_contract_and_simplex_decoder():
-    config = ModelConfig(
-        chemical_latent_dim=4, context_latent_dim=2, token_dim=32, transformer_ff_dim=64, dropout_rate=0.2
-    )
-    embedding = np.zeros((7, 16), dtype=np.float32)
-    means, scales = _task_stats()
-    model = build_vibann(6, 6, 12, 6, 8, (3, 4), means, scales, config, embedding)
+    config = _config()
+    model = _build(config)
     inputs = _inputs()
     output = model(inputs, training=False)
-    assert output["hardness"].shape == (3, 1)
-    assert output["hardness_log_variance"].shape == (3, 1)
+    assert output[PRIMARY].shape == (3, 1)
     assert output["composition"].shape == (3, 6)
-    assert set(output) == {
-        "hardness", "hardness_log_variance", "P_glass", "Tg", "Tx", "Tl",
-        "Delta_Tx", "Dc", "E", "rho", "YS", "UTS", "elongation", "composition"
+    expected = {
+        "hardness", "P_glass", "Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho",
+        "YS", "UTS", "elongation", "composition",
     }
+    expected |= {
+        f"{PRIMARY}_q{int(round(100 * q)):02d}" for q in config.primary_quantiles
+    }
+    expected |= {f"{task}_log_variance" for task in config.continuous_aleatoric_tasks}
+    assert set(output) == expected
     assert np.allclose(output["composition"].numpy().sum(axis=1), 1.0)
 
     decoder = make_decoder(model)
@@ -74,22 +193,78 @@ def test_model_contract_and_simplex_decoder():
     assert pair_attention[0].shape == (3, config.transformer_heads, 6, 6)
 
 
+def test_alloy_descriptor_head_is_present_only_when_requested():
+    without = _build(_config(), alloy_descriptor_dim=0)
+    assert "alloy_descriptors" not in without(_inputs(), training=False)
+    with_head = _build(_config(), alloy_descriptor_dim=5)
+    assert with_head(_inputs(), training=False)["alloy_descriptors"].shape == (3, 5)
+
+
+def test_primary_quantiles_are_positive_and_never_cross():
+    layer = PositiveQuantileHead(600.0, 300.0, (0.05, 0.10, 0.50, 0.90, 0.95))
+    latent = tf.random.stateless_normal((8, 12), seed=(3, 5))
+    result = layer(latent)
+    curves = np.concatenate([value.numpy() for value in result[:-1]], axis=1) * 300.0 + 600.0
+    assert np.all(curves > 0.0)
+    assert np.all(np.diff(curves, axis=1) > 0.0)
+
+
+def test_point_estimate_stays_inside_its_own_quantile_band():
+    config = _config(dropout_rate=0.0)
+    model = _build(config)
+    output = model(_inputs(batch=4), training=False)
+    point = output[PRIMARY].numpy().reshape(-1)
+    lower = output[f"{PRIMARY}_q50"].numpy().reshape(-1)
+    upper = output[f"{PRIMARY}_q95"].numpy().reshape(-1)
+    assert np.all(point >= lower - 1.0e-6)
+    assert np.all(point <= upper + 1.0e-6)
+
+
+def test_uts_yield_gradient_block_is_training_only():
+    means, scales = _task_stats()
+    head = UltimateStrengthAboveYieldHead(means, scales)
+    latent = tf.ones((2, 6), dtype=tf.float32)
+    ys = tf.Variable(np.zeros((2, 1), dtype=np.float32))
+
+    head.block_yield_gradient = True
+    with tf.GradientTape() as tape:
+        blocked = tf.reduce_sum(head((latent, ys)))
+    assert tape.gradient(blocked, ys) is None
+
+    head.block_yield_gradient = False
+    with tf.GradientTape() as tape:
+        released = tf.reduce_sum(head((latent, ys)))
+    gradient = tape.gradient(released, ys)
+    assert gradient is not None
+    # UTS = YS + gap in physical units, so d(UTS_scaled)/d(YS_scaled) is the
+    # ratio of their scales and must not be zero.
+    assert np.allclose(gradient.numpy(), scales["YS"] / scales["UTS"])
+
+
+def test_set_yield_gradient_block_reaches_the_model_head():
+    model = _build(_config(dropout_rate=0.0))
+    assert set_yield_gradient_block(model, False) == 1
+    assert set_yield_gradient_block(model, True) == 1
+
+
+def test_uts_is_never_below_ys():
+    model = _build(_config(dropout_rate=0.0))
+    means, scales = _task_stats()
+    output = model(_inputs(batch=8), training=False)
+    ys = output["YS"].numpy().reshape(-1) * scales["YS"] + means["YS"]
+    uts = output["UTS"].numpy().reshape(-1) * scales["UTS"] + means["UTS"]
+    assert np.all(uts >= ys - 1.0e-4)
+
+
 def test_sparse_decoder_training_relaxation_and_deterministic_inference():
     tf.keras.utils.set_random_seed(7)
-    config = ModelConfig(
-        chemical_latent_dim=4,
-        context_latent_dim=2,
-        token_dim=32,
-        transformer_ff_dim=64,
+    config = _config(
         dropout_rate=0.0,
         decoder_min_elements=1,
         decoder_max_elements=5,
         decoder_gumbel_temperature=0.5,
     )
-    means, scales = _task_stats()
-    model = build_vibann(
-        6, 6, 12, 6, 8, (3, 4), means, scales, config, np.zeros((7, 16), dtype=np.float32)
-    )
+    model = _build(config)
     decoder = make_decoder(model)
     latent = tf.zeros((2, 4), dtype=tf.float32)
     first = decoder(latent, training=False).numpy()
@@ -103,17 +278,13 @@ def test_sparse_decoder_training_relaxation_and_deterministic_inference():
 
 def test_mc_dropout_changes_predictions_without_updating_batch_norm():
     tf.keras.utils.set_random_seed(11)
-    config = ModelConfig(
-        chemical_latent_dim=4, context_latent_dim=2, token_dim=32, transformer_ff_dim=64, dropout_rate=0.4
-    )
-    means, scales = _task_stats()
-    model = build_vibann(6, 6, 12, 6, 8, (3, 4), means, scales, config, np.zeros((7, 16), dtype=np.float32))
+    model = _build(_config(dropout_rate=0.4))
     inputs = _inputs(batch=16)
-    batch_norm = model.get_layer("hardness_1_bn")
+    batch_norm = model.get_layer("primary_1_bn")
     before = batch_norm.moving_mean.numpy().copy()
     assert set_mc_dropout(model, True) > 0
-    first = model(inputs, training=False)["hardness"].numpy()
-    second = model(inputs, training=False)["hardness"].numpy()
+    first = model(inputs, training=False)[PRIMARY].numpy()
+    second = model(inputs, training=False)[PRIMARY].numpy()
     set_mc_dropout(model, False)
     assert not np.allclose(first, second)
     assert np.array_equal(before, batch_norm.moving_mean.numpy())
@@ -130,19 +301,15 @@ def test_mat2vec_csv_is_aligned_to_vocabulary(tmp_path):
 
 def test_encoder_is_invariant_to_token_order():
     tf.keras.utils.set_random_seed(17)
-    config = ModelConfig(
-        chemical_latent_dim=4, context_latent_dim=2, token_dim=32, transformer_ff_dim=64, dropout_rate=0.0
-    )
-    means, scales = _task_stats()
-    model = build_vibann(6, 6, 12, 6, 8, (3, 4), means, scales, config, np.zeros((7, 16), dtype=np.float32))
+    model = _build(_config(dropout_rate=0.0))
     inputs = _inputs(batch=1)
-    baseline = model(inputs, training=False)["hardness"].numpy()
+    baseline = model(inputs, training=False)[PRIMARY].numpy()
     permutation = np.array([3, 0, 5, 2, 1, 4])
     permuted = {key: value.copy() for key, value in inputs.items()}
     for key in ("element_ids", "fractions", "descriptors", "token_mask"):
         permuted[key] = permuted[key][:, permutation]
     permuted["edge_features"] = permuted["edge_features"][:, permutation][:, :, permutation]
-    actual = model(permuted, training=False)["hardness"].numpy()
+    actual = model(permuted, training=False)[PRIMARY].numpy()
     assert np.allclose(baseline, actual, atol=1.0e-5)
 
 
@@ -160,26 +327,19 @@ def test_physical_edges_change_attention_bias():
 
 def test_global_state_changes_prediction_for_same_composition():
     tf.keras.utils.set_random_seed(29)
-    config = ModelConfig(
-        chemical_latent_dim=4, context_latent_dim=2, token_dim=32, transformer_ff_dim=64, dropout_rate=0.0
-    )
-    means, scales = _task_stats()
-    model = build_vibann(6, 6, 12, 6, 8, (3, 4), means, scales, config, np.zeros((7, 16), dtype=np.float32))
+    model = _build(_config(dropout_rate=0.0))
     inputs = _inputs(batch=2)
     inputs["global_numeric"][1, 0] = 2.0
     inputs["global_categorical"][1] = [1, 2]
     output = model(inputs, training=False)
-    prediction = output["hardness"].numpy().reshape(-1)
+    prediction = output[PRIMARY].numpy().reshape(-1)
     assert not np.isclose(prediction[0], prediction[1])
     assert np.allclose(output["composition"].numpy()[0], output["composition"].numpy()[1], atol=1.0e-6)
 
 
 def test_factorized_chemical_and_context_latents():
-    config = ModelConfig(
-        chemical_latent_dim=5, context_latent_dim=3, token_dim=32, transformer_ff_dim=64, dropout_rate=0.0
-    )
-    means, scales = _task_stats()
-    model = build_vibann(6, 6, 12, 6, 8, (3, 4), means, scales, config, np.zeros((7, 16), dtype=np.float32))
+    config = _config(chemical_latent_dim=5, context_latent_dim=3, dropout_rate=0.0)
+    model = _build(config)
     inputs = _inputs(batch=2)
     chemistry_inputs = {
         key: inputs[key]
@@ -193,27 +353,12 @@ def test_factorized_chemical_and_context_latents():
     assert make_decoder(model).input_shape == (None, 5)
 
 
-def test_hardness_curve_is_positive_continuous_and_monotone():
-    layer = HardnessCurveLayer(1000.0, 200.0)
-    identical_material = tf.ones((3, 8), dtype=tf.float32)
-    load = tf.constant([[0.5], [1.0], [2.0]], dtype=tf.float32)
-    scaled, parameters = layer(identical_material, load)
-    physical = scaled.numpy().reshape(-1) * 200.0 + 1000.0
-    assert np.all(physical > 0.0)
-    assert physical[0] >= physical[1] >= physical[2]
-    assert parameters.shape == (3, 3)
-
-
-def test_full_model_curve_parameters_do_not_depend_on_load():
-    config = ModelConfig(
-        chemical_latent_dim=4, context_latent_dim=2, token_dim=32, transformer_ff_dim=64, dropout_rate=0.0
-    )
-    means, scales = _task_stats()
-    model = build_vibann(6, 6, 12, 6, 8, (3, 4), means, scales, config, np.zeros((7, 16), dtype=np.float32))
+def test_static_primary_prediction_ignores_the_legacy_load_input():
+    model = _build(_config(dropout_rate=0.0))
     inputs = _inputs(batch=2)
     inputs["load_raw"][:, 0] = [0.5, 2.0]
-    parameters = make_hardness_parameter_model(model)(inputs, training=False).numpy()
-    assert np.allclose(parameters[0], parameters[1], atol=1.0e-6)
+    prediction = model(inputs, training=False)[PRIMARY].numpy()
+    assert np.allclose(prediction[0], prediction[1], atol=1.0e-6)
 
 
 def test_sparse_decoder_support_cardinality_is_variable():
@@ -227,15 +372,11 @@ def test_sparse_decoder_support_cardinality_is_variable():
 
 
 def test_model_round_trip_preserves_custom_decoder(tmp_path):
-    config = ModelConfig(
-        chemical_latent_dim=4, context_latent_dim=2, token_dim=32, transformer_ff_dim=64, dropout_rate=0.0
-    )
-    means, scales = _task_stats()
-    model = build_vibann(6, 6, 12, 6, 8, (3, 4), means, scales, config, np.zeros((7, 16), dtype=np.float32))
+    model = _build(_config(dropout_rate=0.0))
     path = tmp_path / "model.keras"
     model.save(path)
     restored = tf.keras.models.load_model(path, compile=False)
     assert np.allclose(
-        model(_inputs(), training=False)["hardness"],
-        restored(_inputs(), training=False)["hardness"],
+        model(_inputs(), training=False)[PRIMARY],
+        restored(_inputs(), training=False)[PRIMARY],
     )

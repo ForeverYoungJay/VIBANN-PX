@@ -5,12 +5,19 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from pathlib import Path
 import json
+import math
+from statistics import NormalDist
 
 import numpy as np
 import pandas as pd
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score, roc_auc_score
 
-from .uncertainty import PredictiveDistribution, UncertaintyCalibration
+from .uncertainty import (
+    ContinuousTaskCalibration,
+    PredictiveDistribution,
+    UncertaintyCalibration,
+)
+from .config import SUPERVISED_TASKS
 
 
 @dataclass(frozen=True)
@@ -25,10 +32,45 @@ class RegressionMetrics:
 
 @dataclass(frozen=True)
 class IntervalMetrics:
-    count: int
     empirical_coverage: float
+    one_sided_lower_coverage: float
     mean_width: float
     nominal_coverage: float
+
+
+@dataclass(frozen=True)
+class ConditionalCoverageMetrics:
+    bin_index: int
+    count: int
+    predicted_min: float
+    predicted_max: float
+    bin_lower_edge: float | None
+    bin_upper_edge: float | None
+    empirical_coverage: float
+    one_sided_lower_coverage: float
+    mean_width: float
+
+
+@dataclass(frozen=True)
+class ProperScoringMetrics:
+    crps: float
+    crps_method: str
+    gaussian_nll: float | None
+    gaussian_nll_method: str | None
+    gaussian_crps_exact: float | None
+    mean_pinball_loss: float | None
+
+
+@dataclass(frozen=True)
+class TailRetrievalMetrics:
+    fraction: float
+    k: int
+    overlap: int
+    actual_top_count_with_ties: int
+    predicted_top_count_with_ties: int
+    actual_boundary_tie_count: int
+    predicted_boundary_tie_count: int
+    tail_hit_rate: float
 
 
 @dataclass(frozen=True)
@@ -37,7 +79,9 @@ class EvaluationReport:
     top_20_percent: RegressionMetrics
     top_10_percent: RegressionMetrics
     intervals: IntervalMetrics
-    conditional_intervals: dict[str, IntervalMetrics]
+    conditional_coverage: tuple[ConditionalCoverageMetrics, ...]
+    proper_scoring: ProperScoringMetrics
+    tail_retrieval: tuple[TailRetrievalMetrics, ...]
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -71,47 +115,192 @@ def _upper_tail(observed: np.ndarray, predicted: np.ndarray, fraction: float) ->
     return regression_metrics(np.asarray(observed)[mask], np.asarray(predicted)[mask])
 
 
+def _interval_metrics(
+    observed: np.ndarray,
+    lower: np.ndarray,
+    upper: np.ndarray,
+    nominal_coverage: float,
+) -> IntervalMetrics:
+    y = np.asarray(observed, dtype=np.float64).reshape(-1)
+    lo = np.asarray(lower, dtype=np.float64).reshape(-1)
+    hi = np.asarray(upper, dtype=np.float64).reshape(-1)
+    return IntervalMetrics(
+        empirical_coverage=float(np.mean((y >= lo) & (y <= hi))),
+        one_sided_lower_coverage=float(np.mean(y >= lo)),
+        mean_width=float(np.mean(hi - lo)),
+        nominal_coverage=float(nominal_coverage),
+    )
+
+
+def _conditional_coverage(
+    observed: np.ndarray,
+    predicted: np.ndarray,
+    lower: np.ndarray,
+    upper: np.ndarray,
+    edges: tuple[float, ...],
+) -> tuple[ConditionalCoverageMetrics, ...]:
+    y = np.asarray(observed, dtype=np.float64).reshape(-1)
+    mean = np.asarray(predicted, dtype=np.float64).reshape(-1)
+    lo = np.asarray(lower, dtype=np.float64).reshape(-1)
+    hi = np.asarray(upper, dtype=np.float64).reshape(-1)
+    bins = np.digitize(mean, np.asarray(edges, dtype=np.float64), right=False)
+    result: list[ConditionalCoverageMetrics] = []
+    for index in range(len(edges) + 1):
+        selected = bins == index
+        if not selected.any():
+            continue
+        result.append(ConditionalCoverageMetrics(
+            bin_index=index,
+            count=int(selected.sum()),
+            predicted_min=float(mean[selected].min()),
+            predicted_max=float(mean[selected].max()),
+            bin_lower_edge=None if index == 0 else float(edges[index - 1]),
+            bin_upper_edge=None if index == len(edges) else float(edges[index]),
+            empirical_coverage=float(np.mean((y[selected] >= lo[selected]) & (y[selected] <= hi[selected]))),
+            one_sided_lower_coverage=float(np.mean(y[selected] >= lo[selected])),
+            mean_width=float(np.mean(hi[selected] - lo[selected])),
+        ))
+    return tuple(result)
+
+
+def _tail_retrieval(
+    observed: np.ndarray,
+    predicted: np.ndarray,
+    fractions: tuple[float, ...] = (0.20, 0.10),
+) -> tuple[TailRetrievalMetrics, ...]:
+    y = np.asarray(observed, dtype=np.float64).reshape(-1)
+    p = np.asarray(predicted, dtype=np.float64).reshape(-1)
+    result: list[TailRetrievalMetrics] = []
+    for fraction in fractions:
+        k = max(1, int(np.ceil(y.size * fraction)))
+        actual_threshold = float(np.sort(y)[-k])
+        predicted_threshold = float(np.sort(p)[-k])
+        # Include every boundary tie. This is deterministic and makes the
+        # effective set sizes explicit instead of relying on argpartition's
+        # arbitrary choice among equal values.
+        actual_top = y >= actual_threshold
+        predicted_top = p >= predicted_threshold
+        overlap = int(np.sum(actual_top & predicted_top))
+        predicted_count = int(predicted_top.sum())
+        result.append(TailRetrievalMetrics(
+            fraction=fraction,
+            k=k,
+            overlap=overlap,
+            actual_top_count_with_ties=int(actual_top.sum()),
+            predicted_top_count_with_ties=predicted_count,
+            actual_boundary_tie_count=int(np.sum(y == actual_threshold)),
+            predicted_boundary_tie_count=int(np.sum(p == predicted_threshold)),
+            tail_hit_rate=overlap / max(predicted_count, 1),
+        ))
+    return tuple(result)
+
+
+def _shared_quantile_grid_score(
+    observed: np.ndarray,
+    levels: np.ndarray,
+    quantile_values: np.ndarray,
+) -> tuple[float, float]:
+    y = np.asarray(observed, dtype=np.float64).reshape(-1)
+    tau = np.asarray(levels, dtype=np.float64).reshape(-1)
+    values = np.asarray(quantile_values, dtype=np.float64)
+    if values.shape != (tau.size, y.size):
+        raise ValueError("Quantile predictions must be shaped (n_quantiles, n_samples).")
+    errors = y[None, :] - values
+    pinball = np.maximum(tau[:, None] * errors, (tau[:, None] - 1.0) * errors)
+    mean_by_level = pinball.mean(axis=1)
+    # rho_tau -> 0 at tau=0 and tau=1. Both model families use this exact
+    # five-point grid and the same zero-endpoint trapezoidal approximation.
+    extended_levels = np.concatenate(([0.0], tau, [1.0]))
+    extended_losses = np.concatenate(([0.0], mean_by_level, [0.0]))
+    return (
+        float(2.0 * np.trapezoid(extended_losses, extended_levels)),
+        float(mean_by_level.mean()),
+    )
+
+
+def _proper_scoring(
+    observed: np.ndarray,
+    distribution: PredictiveDistribution,
+) -> ProperScoringMetrics:
+    y = np.asarray(observed, dtype=np.float64).reshape(-1)
+    if distribution.quantile_values is not None and distribution.quantile_levels:
+        levels = np.asarray(distribution.quantile_levels, dtype=np.float64)
+        values = np.asarray(distribution.quantile_values, dtype=np.float64)
+        crps, mean_pinball = _shared_quantile_grid_score(y, levels, values)
+        return ProperScoringMetrics(
+            crps=crps,
+            crps_method="shared_five_quantile_zero_endpoint_trapezoid",
+            gaussian_nll=None,
+            gaussian_nll_method=None,
+            gaussian_crps_exact=None,
+            mean_pinball_loss=mean_pinball,
+        )
+    sigma = np.maximum(np.asarray(distribution.standard_deviation, dtype=np.float64), 1.0e-8)
+    residual = y - np.asarray(distribution.mean, dtype=np.float64)
+    z = residual / sigma
+    shared_levels = np.asarray((0.05, 0.10, 0.50, 0.90, 0.95), dtype=np.float64)
+    gaussian_quantiles = np.asarray([
+        distribution.mean + sigma * NormalDist().inv_cdf(float(level))
+        for level in shared_levels
+    ])
+    shared_crps, mean_pinball = _shared_quantile_grid_score(
+        y, shared_levels, gaussian_quantiles
+    )
+    phi = np.exp(-0.5 * z * z) / np.sqrt(2.0 * np.pi)
+    cdf = 0.5 * (1.0 + np.vectorize(math.erf)(z / np.sqrt(2.0)))
+    exact_crps = sigma * (z * (2.0 * cdf - 1.0) + 2.0 * phi - 1.0 / np.sqrt(np.pi))
+    nll = 0.5 * (np.log(2.0 * np.pi * sigma * sigma) + z * z)
+    return ProperScoringMetrics(
+        crps=shared_crps,
+        crps_method="shared_five_quantile_zero_endpoint_trapezoid",
+        gaussian_nll=float(np.mean(nll)),
+        gaussian_nll_method="moment_matched_gaussian_predictive_distribution",
+        gaussian_crps_exact=float(np.mean(exact_crps)),
+        mean_pinball_loss=mean_pinball,
+    )
+
+
 def evaluate_distribution(
     observed: np.ndarray,
     distribution: PredictiveDistribution,
     calibration: UncertaintyCalibration,
+    evaluation_bin_edges: tuple[float, ...] = (),
 ) -> EvaluationReport:
     y = np.asarray(observed, dtype=np.float32).reshape(-1)
     lower, upper = calibration.interval(distribution)
-    intervals = IntervalMetrics(
-        count=int(y.size),
-        empirical_coverage=(
-            float(np.mean((y >= lower) & (y <= upper))) if calibration.status == "available" else float("nan")
-        ),
-        mean_width=float(np.mean(upper - lower)) if calibration.status == "available" else float("nan"),
-        nominal_coverage=1.0 - calibration.alpha,
-    )
-    assignments = np.digitize(
-        distribution.mean, np.asarray(calibration.mondrian_edges), right=False
-    ) if calibration.mondrian_edges and calibration.status == "available" else np.zeros(y.size, dtype=np.int32)
-    conditional: dict[str, IntervalMetrics] = {}
-    for bin_index in range(int(assignments.max()) + 1):
-        selected = assignments == bin_index
-        if not selected.any():
-            continue
-        conditional[f"predicted_hardness_bin_{bin_index}"] = IntervalMetrics(
-            count=int(selected.sum()),
-            empirical_coverage=(
-                float(np.mean((y[selected] >= lower[selected]) & (y[selected] <= upper[selected])))
-                if calibration.status == "available" else float("nan")
-            ),
-            mean_width=(
-                float(np.mean(upper[selected] - lower[selected]))
-                if calibration.status == "available" else float("nan")
-            ),
-            nominal_coverage=1.0 - calibration.alpha,
-        )
+    intervals = _interval_metrics(y, lower, upper, 1.0 - calibration.alpha)
     return EvaluationReport(
         overall=regression_metrics(y, distribution.mean),
         top_20_percent=_upper_tail(y, distribution.mean, 0.20),
         top_10_percent=_upper_tail(y, distribution.mean, 0.10),
         intervals=intervals,
-        conditional_intervals=conditional,
+        conditional_coverage=_conditional_coverage(
+            y, distribution.mean, lower, upper, evaluation_bin_edges
+        ),
+        proper_scoring=_proper_scoring(y, distribution),
+        tail_retrieval=_tail_retrieval(y, distribution.mean),
+    )
+
+
+def evaluate_continuous_distribution(
+    observed: np.ndarray,
+    distribution: PredictiveDistribution,
+    calibration: ContinuousTaskCalibration,
+    evaluation_bin_edges: tuple[float, ...] = (),
+) -> EvaluationReport:
+    """Evaluate a heteroscedastic auxiliary task, including its conformal interval."""
+    y = np.asarray(observed, dtype=np.float32).reshape(-1)
+    lower, upper = calibration.interval(distribution.mean, distribution.standard_deviation)
+    return EvaluationReport(
+        overall=regression_metrics(y, distribution.mean),
+        top_20_percent=_upper_tail(y, distribution.mean, 0.20),
+        top_10_percent=_upper_tail(y, distribution.mean, 0.10),
+        intervals=_interval_metrics(y, lower, upper, 1.0 - calibration.alpha),
+        conditional_coverage=_conditional_coverage(
+            y, distribution.mean, lower, upper, evaluation_bin_edges
+        ),
+        proper_scoring=_proper_scoring(y, distribution),
+        tail_retrieval=_tail_retrieval(y, distribution.mean),
     )
 
 
@@ -120,21 +309,25 @@ def prediction_table(
     distribution: PredictiveDistribution,
     calibration: UncertaintyCalibration,
     row_index: np.ndarray | None = None,
+    task: str = "YS",
 ) -> pd.DataFrame:
     lower, upper = calibration.interval(distribution)
     table = pd.DataFrame(
         {
-            "observed_HV": np.asarray(observed).reshape(-1),
-            "predicted_HV": distribution.mean,
-            "interval_lower_HV": lower,
-            "interval_upper_HV": upper,
+            f"observed_{task}": np.asarray(observed).reshape(-1),
+            f"predicted_{task}": distribution.mean,
+            f"{distribution.uncertainty_kind}_sigma_{task}": distribution.standard_deviation,
+            f"interval_lower_{task}": lower,
+            f"interval_upper_{task}": upper,
         }
     )
-    table[f"{distribution.uncertainty_kind}_sigma_HV"] = distribution.standard_deviation
     if distribution.aleatoric_variance is not None:
-        table["aleatoric_sigma_HV"] = np.sqrt(distribution.aleatoric_variance)
+        table[f"aleatoric_sigma_{task}"] = np.sqrt(distribution.aleatoric_variance)
     if distribution.epistemic_variance is not None:
-        table["epistemic_sigma_HV"] = np.sqrt(distribution.epistemic_variance)
+        table[f"epistemic_sigma_{task}"] = np.sqrt(distribution.epistemic_variance)
+    if distribution.quantile_values is not None:
+        for level, values in zip(distribution.quantile_levels, distribution.quantile_values):
+            table[f"q{int(round(100 * level)):02d}_{task}"] = values
     if row_index is not None:
         table.insert(0, "source_row", np.asarray(row_index).reshape(-1))
     return table
@@ -149,7 +342,9 @@ def evaluate_multitask_predictions(
 ) -> dict[str, dict[str, float | int]]:
     """Evaluate every task on its own observed subset."""
     result: dict[str, dict[str, float | int]] = {}
-    for task in ("P_glass", "Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho"):
+    for task in SUPERVISED_TASKS:
+        if task == "hardness":
+            continue
         observed = np.asarray(masks[task], dtype=bool).reshape(-1)
         if observed.sum() == 0:
             continue
@@ -164,14 +359,6 @@ def evaluate_multitask_predictions(
                 ),
                 "brier_score": float(np.mean(np.square(actual - probability))),
             }
-            bin_edges = np.linspace(0.0, 1.0, 11)
-            bin_ids = np.clip(np.digitize(probability, bin_edges[1:-1]), 0, 9)
-            ece = 0.0
-            for bin_index in range(10):
-                selected = bin_ids == bin_index
-                if selected.any():
-                    ece += selected.mean() * abs(actual[selected].mean() - probability[selected].mean())
-            metrics["expected_calibration_error"] = float(ece)
             is_binary = np.all((actual == 0.0) | (actual == 1.0))
             if is_binary:
                 labels = actual.astype(np.int32)
@@ -198,7 +385,9 @@ def multitask_prediction_table(
 ) -> pd.DataFrame:
     """Build an all-row table; missing observations remain NaN."""
     table = pd.DataFrame({"source_row": np.asarray(row_index).reshape(-1)})
-    for task in ("P_glass", "Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho"):
+    for task in SUPERVISED_TASKS:
+        if task == "hardness":
+            continue
         predicted = np.asarray(predictions[task]).reshape(-1)
         actual = np.asarray(targets[task]).reshape(-1)
         if task != "P_glass":

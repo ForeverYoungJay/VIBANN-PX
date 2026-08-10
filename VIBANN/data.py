@@ -18,7 +18,7 @@ from sklearn.cluster import KMeans
 from sklearn.model_selection import GroupShuffleSplit
 from sklearn.preprocessing import StandardScaler
 
-from .config import DataConfig
+from .config import CONTINUOUS_TASKS, DataConfig
 
 
 def task_columns(config: DataConfig) -> dict[str, str]:
@@ -32,6 +32,9 @@ def task_columns(config: DataConfig) -> dict[str, str]:
         "Dc": config.critical_diameter_column,
         "E": config.elastic_modulus_column,
         "rho": config.density_column,
+        "YS": config.yield_strength_column,
+        "UTS": config.ultimate_tensile_strength_column,
+        "elongation": config.elongation_column,
     }
 
 
@@ -47,7 +50,7 @@ class GlobalStateSchema:
 
     @property
     def numeric_dim(self) -> int:
-        # Load is deliberately excluded: it enters only the final hardness curve.
+        # The legacy indentation-load field is not part of HEA process context.
         return 2 * len(self.numeric_columns)
 
     @property
@@ -71,6 +74,8 @@ class ArrayPartition:
     hardness_scaled: np.ndarray
     task_targets: dict[str, np.ndarray]
     task_masks: dict[str, np.ndarray]
+    alloy_descriptors: np.ndarray
+    alloy_descriptor_mask: np.ndarray
     sample_weight: np.ndarray
     row_index: np.ndarray
     group: np.ndarray
@@ -94,12 +99,16 @@ class PreparedData:
     task_scales: dict[str, float]
     active_tasks: tuple[str, ...]
     task_label_counts: dict[str, int]
+    alloy_descriptor_columns: tuple[str, ...]
+    alloy_descriptor_means: np.ndarray
+    alloy_descriptor_scales: np.ndarray
     load_median: float
     max_tokens: int
     load_scaler: StandardScaler
     hardness_mean: float
     hardness_scale: float
     split_protocol: str
+    primary_task: str
 
     @property
     def n_elements(self) -> int:
@@ -167,7 +176,9 @@ def prepare_inference_inputs(
     if missing:
         raise ValueError(f"Inference data is missing element columns: {missing}")
     composition = normalize_simplex(
-        frame.loc[:, artifacts.composition_columns].to_numpy(dtype=np.float32)
+        frame.loc[:, artifacts.composition_columns].to_numpy(dtype=np.float32),
+        tolerance=config.simplex_tolerance,
+        row_labels=frame.index.to_numpy(),
     )
     element_ids, fractions, descriptors, edges, mask = tokenize_compositions(
         composition,
@@ -411,10 +422,12 @@ def load_dataset(path: str | Path, config: DataConfig = DataConfig()) -> pd.Data
             observed = converted.dropna().to_numpy(dtype=np.float64)
             if np.any((observed < 0) | (observed > 1)):
                 raise ValueError("P_glass labels must lie in [0, 1].")
-        if task in {"Tg", "Tx", "Tl", "Dc", "E", "rho"} and np.any(converted.dropna() <= 0):
+        if task in {"Tg", "Tx", "Tl", "Dc", "E", "rho", "YS", "UTS"} and np.any(
+            converted.dropna() <= 0
+        ):
             raise ValueError(f"Observed labels for '{task}' must be positive in canonical units.")
-        if task == "Delta_Tx" and np.any(converted.dropna() < 0):
-            raise ValueError("Delta_Tx labels must be non-negative.")
+        if task in {"Delta_Tx", "elongation"} and np.any(converted.dropna() < 0):
+            raise ValueError(f"Observed labels for '{task}' must be non-negative.")
     if observed_task_count == 0:
         raise ValueError("Dataset contains no observed multi-task labels.")
     if "Tg" in converted_tasks and "Tx" in converted_tasks:
@@ -425,6 +438,10 @@ def load_dataset(path: str | Path, config: DataConfig = DataConfig()) -> pd.Data
         valid = converted_tasks["Tx"].notna() & converted_tasks["Tl"].notna()
         if np.any(converted_tasks["Tl"][valid] < converted_tasks["Tx"][valid]):
             raise ValueError("Tl must be greater than or equal to Tx.")
+    if "YS" in converted_tasks and "UTS" in converted_tasks:
+        valid = converted_tasks["YS"].notna() & converted_tasks["UTS"].notna()
+        if np.any(converted_tasks["UTS"][valid] < converted_tasks["YS"][valid]):
+            raise ValueError("UTS must be greater than or equal to YS when both are observed.")
     for column in config.process_numeric_columns:
         if column in frame:
             converted = pd.to_numeric(frame[column], errors="coerce")
@@ -437,10 +454,43 @@ def load_dataset(path: str | Path, config: DataConfig = DataConfig()) -> pd.Data
         raise ValueError("Composition fractions must be non-negative.")
     if (frame[composition_columns].sum(axis=1) <= 0).any():
         raise ValueError("Every row must contain at least one positive element fraction.")
+    validate_simplex_totals(
+        frame[composition_columns].to_numpy(dtype=np.float64),
+        config.simplex_tolerance,
+        frame.index.to_numpy(),
+    )
     return frame
 
 
-def normalize_simplex(values: np.ndarray, epsilon: float = 1.0e-12) -> np.ndarray:
+def validate_simplex_totals(
+    values: np.ndarray,
+    tolerance: float,
+    row_labels: np.ndarray | None = None,
+) -> None:
+    """Reject compositions too far from unit sum before any normalization."""
+    x = np.asarray(values, dtype=np.float64)
+    if x.ndim != 2:
+        raise ValueError(f"Composition array must be 2D, got {x.shape}.")
+    totals = x.sum(axis=1)
+    invalid = np.flatnonzero(np.abs(totals - 1.0) > tolerance + 1.0e-12)
+    if invalid.size == 0:
+        return
+    labels = np.arange(len(x)) if row_labels is None else np.asarray(row_labels)
+    preview = ", ".join(
+        f"row {labels[index]}: sum={totals[index]:.6g}" for index in invalid[:12]
+    )
+    raise ValueError(
+        f"{invalid.size} composition rows exceed simplex_tolerance={tolerance:g}; "
+        f"normalization was not applied. {preview}"
+    )
+
+
+def normalize_simplex(
+    values: np.ndarray,
+    epsilon: float = 1.0e-12,
+    tolerance: float | None = None,
+    row_labels: np.ndarray | None = None,
+) -> np.ndarray:
     x = np.asarray(values, dtype=np.float32)
     if x.ndim != 2:
         raise ValueError(f"Composition array must be 2D, got {x.shape}.")
@@ -449,6 +499,8 @@ def normalize_simplex(values: np.ndarray, epsilon: float = 1.0e-12) -> np.ndarra
     total = x.sum(axis=1, keepdims=True)
     if np.any(total <= epsilon):
         raise ValueError("Composition array contains an empty row.")
+    if tolerance is not None:
+        validate_simplex_totals(x, tolerance, row_labels)
     return (x / total).astype(np.float32)
 
 
@@ -695,6 +747,8 @@ def _training_family_weights(
     train_indices: np.ndarray,
     config: DataConfig,
 ) -> np.ndarray:
+    if not config.family_frequency_weighting:
+        return np.ones(len(composition), dtype=np.float32)
     keys = _family_keys(composition, columns)
     counts: dict[tuple[str, ...], int] = {}
     for index in train_indices:
@@ -702,54 +756,12 @@ def _training_family_weights(
         counts[key] = counts.get(key, 0) + 1
     weights = np.ones(len(keys), dtype=np.float32)
     for index, key in enumerate(keys):
-        if config.family_frequency_weighting:
-            weights[index] = 1.0 / np.sqrt(max(1, counts.get(key, 1)))
-        normalized = ",".join(sorted(key))
-        if normalized in config.family_weight_overrides:
-            weights[index] *= float(config.family_weight_overrides[normalized])
+        weights[index] = 1.0 / np.sqrt(max(1, counts.get(key, 1)))
+        override_key = "+".join(sorted(key))
+        weights[index] *= float(config.family_weight_overrides.get(override_key, 1.0))
     train_mean = float(weights[train_indices].mean())
     weights /= max(train_mean, 1.0e-12)
     return np.clip(weights, config.weight_min, config.weight_max).astype(np.float32)
-
-
-def _protocol_test_mask(
-    composition: np.ndarray,
-    columns: tuple[str, ...],
-    frame: pd.DataFrame,
-    groups: np.ndarray,
-    config: DataConfig,
-) -> tuple[np.ndarray, np.ndarray] | None:
-    """Return a group-closed OOD test mask, or ``None`` for the ordinary split."""
-    protocol = config.split_protocol
-    if protocol == "composition_source":
-        return None
-    row_mask = np.zeros(len(frame), dtype=bool)
-    if protocol == "leave_family_out":
-        if not config.holdout_family:
-            raise ValueError("leave_family_out requires data.holdout_family.")
-        target = set(config.holdout_family)
-        row_mask = np.asarray([set(key) == target for key in _family_keys(composition, columns)])
-    elif protocol == "leave_base_element_out":
-        element = config.holdout_base_element
-        if not element or element not in columns:
-            raise ValueError("leave_base_element_out requires a valid data.holdout_base_element.")
-        element_index = columns.index(element)
-        dominant = np.argmax(composition, axis=1) == element_index
-        row_mask = dominant & (composition[:, element_index] >= config.base_element_min_fraction)
-    elif protocol == "leave_process_out":
-        column, value = config.holdout_process_column, config.holdout_process_value
-        if not column or value is None or column not in frame:
-            raise ValueError("leave_process_out requires an existing process column and holdout value.")
-        row_mask = frame[column].fillna("").astype(str).to_numpy() == str(value)
-    elif protocol == "temporal":
-        if config.temporal_column not in frame or config.temporal_cutoff is None:
-            raise ValueError("temporal split requires data.temporal_column and data.temporal_cutoff.")
-        years = pd.to_numeric(frame[config.temporal_column], errors="coerce").to_numpy()
-        row_mask = np.isfinite(years) & (years > config.temporal_cutoff)
-    heldout_groups = np.unique(groups[row_mask])
-    if heldout_groups.size == 0:
-        raise ValueError(f"Split protocol '{protocol}' selected no held-out groups.")
-    return np.isin(groups, heldout_groups), row_mask
 
 
 def _prepare_task_arrays(
@@ -789,8 +801,7 @@ def _prepare_task_arrays(
     means: dict[str, float] = {}
     scales: dict[str, float] = {}
     scaled: dict[str, np.ndarray] = {}
-    regression_tasks = ("hardness", "Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho")
-    for task in regression_tasks:
+    for task in CONTINUOUS_TASKS:
         observed = raw[task][train_indices]
         observed = observed[np.isfinite(observed)]
         mean = float(observed.mean()) if observed.size else 0.0
@@ -837,7 +848,11 @@ def prepare_data(frame: pd.DataFrame, config: DataConfig = DataConfig()) -> Prep
         *config.metadata_columns,
     }
     columns = tuple(config.element_columns or tuple(c for c in frame.columns if c not in excluded))
-    composition = normalize_simplex(frame.loc[:, columns].to_numpy(dtype=np.float32))
+    composition = normalize_simplex(
+        frame.loc[:, columns].to_numpy(dtype=np.float32),
+        tolerance=config.simplex_tolerance,
+        row_labels=frame.index.to_numpy(),
+    )
     element_descriptors, raw_descriptors, descriptor_columns = load_element_descriptors(columns, config)
     element_edge_features, edge_feature_names = build_element_pair_features(
         columns, raw_descriptors, descriptor_columns, config
@@ -861,18 +876,9 @@ def prepare_data(frame: pd.DataFrame, config: DataConfig = DataConfig()) -> Prep
     balance_labels = cluster.astype(np.int64) * (1 << len(task_columns(config))) + availability
     all_indices = np.arange(len(frame), dtype=np.int64)
 
-    protocol_selection = _protocol_test_mask(composition, columns, frame, groups, config)
-    protocol_target = np.ones(len(frame), dtype=bool)
-    if protocol_selection is None:
-        development, test = _balanced_group_holdout(
-            all_indices, groups, balance_labels, config.test_fraction, config.seed, config.split_candidates
-        )
-    else:
-        protocol_mask, protocol_target = protocol_selection
-        test = all_indices[protocol_mask]
-        development = all_indices[~protocol_mask]
-        if np.unique(groups[development]).size < 6:
-            raise ValueError("OOD holdout leaves too few development groups for train/validation/calibration.")
+    development, test = _balanced_group_holdout(
+        all_indices, groups, balance_labels, config.test_fraction, config.seed, config.split_candidates
+    )
     fit_pool, calibration = _balanced_group_holdout(
         development,
         groups,
@@ -907,6 +913,36 @@ def prepare_data(frame: pd.DataFrame, config: DataConfig = DataConfig()) -> Prep
     raw_tasks, scaled_tasks, task_masks, task_means, task_scales = _prepare_task_arrays(
         frame, train, config
     )
+    alloy_descriptor_columns = tuple(config.alloy_descriptor_columns)
+    if alloy_descriptor_columns:
+        missing_descriptors = sorted(set(alloy_descriptor_columns).difference(frame.columns))
+        if missing_descriptors:
+            raise ValueError(f"Missing configured alloy descriptors: {missing_descriptors}")
+        raw_alloy_descriptors = frame.loc[:, alloy_descriptor_columns].apply(
+            pd.to_numeric, errors="coerce"
+        ).to_numpy(dtype=np.float32)
+        alloy_descriptor_mask = np.isfinite(raw_alloy_descriptors).all(axis=1).astype(np.float32)
+        observed_train = raw_alloy_descriptors[train]
+        if not np.isfinite(observed_train).all():
+            raise ValueError(
+                "Configured alloy descriptors must be complete in the training partition; "
+                "use a curated subset of complete descriptor columns."
+            )
+        alloy_descriptor_means = observed_train.mean(axis=0).astype(np.float32)
+        alloy_descriptor_scales = observed_train.std(axis=0).astype(np.float32)
+        alloy_descriptor_scales = np.where(
+            alloy_descriptor_scales < 1.0e-8, 1.0, alloy_descriptor_scales
+        ).astype(np.float32)
+        alloy_descriptors = np.where(
+            np.isfinite(raw_alloy_descriptors),
+            (raw_alloy_descriptors - alloy_descriptor_means) / alloy_descriptor_scales,
+            0.0,
+        ).astype(np.float32)
+    else:
+        alloy_descriptors = np.empty((len(frame), 0), dtype=np.float32)
+        alloy_descriptor_mask = np.zeros(len(frame), dtype=np.float32)
+        alloy_descriptor_means = np.empty(0, dtype=np.float32)
+        alloy_descriptor_scales = np.empty(0, dtype=np.float32)
     hardness = raw_tasks["hardness"]
     hardness_scaled = scaled_tasks["hardness"]
     hardness_mean = task_means["hardness"]
@@ -933,10 +969,12 @@ def prepare_data(frame: pd.DataFrame, config: DataConfig = DataConfig()) -> Prep
             hardness_scaled=hardness_scaled[index],
             task_targets={task: values[index] for task, values in scaled_tasks.items()},
             task_masks={task: values[index] for task, values in task_masks.items()},
+            alloy_descriptors=alloy_descriptors[index],
+            alloy_descriptor_mask=alloy_descriptor_mask[index],
             sample_weight=weights[index],
             row_index=index,
             group=groups[index],
-            protocol_target=protocol_target[index],
+            protocol_target=np.ones(len(index), dtype=np.float32),
         )
 
     return PreparedData(
@@ -955,10 +993,14 @@ def prepare_data(frame: pd.DataFrame, config: DataConfig = DataConfig()) -> Prep
         task_scales=task_scales,
         active_tasks=active_tasks,
         task_label_counts=task_label_counts,
+        alloy_descriptor_columns=alloy_descriptor_columns,
+        alloy_descriptor_means=alloy_descriptor_means,
+        alloy_descriptor_scales=alloy_descriptor_scales,
         load_median=load_median,
         max_tokens=max_tokens,
         load_scaler=load_scaler,
         hardness_mean=hardness_mean,
         hardness_scale=hardness_scale,
         split_protocol=config.split_protocol,
+        primary_task=config.primary_task,
     )

@@ -51,8 +51,8 @@ def load_ensemble_models(path: str | Path) -> tuple[keras.Model, ...]:
 
 
 @keras.utils.register_keras_serializable(package="VIBANN")
-class TailAwareHardnessLoss(keras.losses.Loss):
-    """MSE plus weighted absolute error above a training-only hardness threshold."""
+class TailAwarePrimaryLoss(keras.losses.Loss):
+    """MSE plus weighted absolute error above a training-only primary-task threshold."""
 
     def __init__(
         self,
@@ -60,14 +60,14 @@ class TailAwareHardnessLoss(keras.losses.Loss):
         alpha: float = 1.0,
         tail_loss_weight: float = 1.0,
         reduction: str = "sum_over_batch_size",
-        name: str = "tail_aware_hardness_loss",
+        name: str = "tail_aware_primary_loss",
     ):
         if not np.isfinite(tail_threshold):
             raise ValueError("tail_threshold must be finite.")
         if not np.isfinite(alpha) or alpha < 0.0:
-            raise ValueError("hardness_tail_alpha must be non-negative.")
+            raise ValueError("primary_tail_alpha must be non-negative.")
         if not np.isfinite(tail_loss_weight) or tail_loss_weight < 0.0:
-            raise ValueError("hardness_tail_loss_weight must be non-negative.")
+            raise ValueError("primary_tail_loss_weight must be non-negative.")
         super().__init__(reduction=reduction, name=name)
         self.tail_threshold = float(tail_threshold)
         self.alpha = float(alpha)
@@ -92,15 +92,14 @@ class TailAwareHardnessLoss(keras.losses.Loss):
         }
 
 
-def _tail_threshold_scaled(data: PreparedData, quantile: float) -> float:
+def _tail_threshold_scaled(data: PreparedData, task: str, quantile: float) -> float:
     if not 0.0 < quantile < 1.0:
-        raise ValueError("hardness_tail_quantile must be strictly between 0 and 1.")
-    observed = data.train.task_masks["hardness"].astype(bool)
-    train_hardness = data.train.hardness[observed]
-    if train_hardness.size == 0:
-        raise ValueError("Tail-aware loss requires observed training hardness labels.")
-    threshold_hv = float(np.quantile(train_hardness, quantile))
-    return (threshold_hv - data.hardness_mean) / data.hardness_scale
+        raise ValueError("primary_tail_quantile must be strictly between 0 and 1.")
+    observed = data.train.task_masks[task].astype(bool)
+    scaled = data.train.task_targets[task][observed]
+    if scaled.size == 0:
+        raise ValueError(f"Tail-aware loss requires observed training {task} labels.")
+    return float(np.quantile(scaled, quantile))
 
 
 class BetaController(keras.callbacks.Callback):
@@ -167,6 +166,8 @@ def _inputs(partition: ArrayPartition) -> dict[str, np.ndarray]:
 def _targets(partition: ArrayPartition) -> dict[str, np.ndarray]:
     targets = {task: values[:, None] for task, values in partition.task_targets.items()}
     targets["composition"] = partition.composition
+    if partition.alloy_descriptors.shape[1] > 0:
+        targets["alloy_descriptors"] = partition.alloy_descriptors
     return targets
 
 
@@ -181,6 +182,10 @@ def _weights(partition: ArrayPartition) -> dict[str, np.ndarray]:
             values *= len(values) / values.sum()
         weights[task] = values
     weights["composition"] = partition.sample_weight
+    if partition.alloy_descriptors.shape[1] > 0:
+        weights["alloy_descriptors"] = (
+            partition.sample_weight * partition.alloy_descriptor_mask
+        ).astype(np.float32)
     return weights
 
 
@@ -209,48 +214,64 @@ def train_once(data: PreparedData, config: ExperimentConfig, seed: int) -> Train
         data.task_scales,
         config.model,
         embedding_matrix,
+        primary_task=config.data.primary_task,
+        alloy_descriptor_dim=len(data.alloy_descriptor_columns),
     )
     set_mc_dropout(model, False)
-    model._hardness_loss_weight = config.training.task_loss_weights["hardness"]
+    model._primary_task = config.data.primary_task
+    model._primary_loss_weight = config.training.task_loss_weights[config.data.primary_task]
     model._task_loss_weights = dict(config.training.task_loss_weights)
     model._quantile_loss_weight = config.training.quantile_loss_weight
-    model._hardness_uncertainty_mode = config.model.hardness_uncertainty_mode
-    model._hardness_quantiles = config.model.hardness_quantiles
+    model._primary_uncertainty_mode = config.model.primary_uncertainty_mode
+    model._primary_quantiles = config.model.primary_quantiles
     model._continuous_aleatoric_tasks = config.model.continuous_aleatoric_tasks
     model._gfa_consistency_weight = config.training.gfa_consistency_weight
     model._gfa_target_correlation = config.training.gfa_target_correlation
     model._gfa_min_joint_labels = config.training.gfa_min_joint_labels
-    if config.training.use_tail_aware_hardness_loss:
-        hardness_loss = TailAwareHardnessLoss(
-            tail_threshold=_tail_threshold_scaled(data, config.training.hardness_tail_quantile),
-            alpha=config.training.hardness_tail_alpha,
-            tail_loss_weight=config.training.hardness_tail_loss_weight,
+    primary_task = config.data.primary_task
+    if config.training.use_tail_aware_primary_loss:
+        primary_loss = TailAwarePrimaryLoss(
+            tail_threshold=_tail_threshold_scaled(
+                data, primary_task, config.training.primary_tail_quantile
+            ),
+            alpha=config.training.primary_tail_alpha,
+            tail_loss_weight=config.training.primary_tail_loss_weight,
         )
-    elif config.model.hardness_uncertainty_mode == "cqr":
-        # This ablation keeps the point curve inside the quantile band but
-        # trains its gate with a conventional absolute-error point objective.
-        hardness_loss = keras.losses.MeanAbsoluteError()
+    elif config.model.primary_uncertainty_mode == "cqr":
+        primary_loss = keras.losses.MeanAbsoluteError()
     else:
-        # compute_loss replaces this MSE with Gaussian NLL below.
-        hardness_loss = keras.losses.MeanSquaredError()
-    loss_weights = dict(config.training.task_loss_weights)
+        primary_loss = keras.losses.MeanSquaredError()
+    losses = {
+        "hardness": keras.losses.MeanSquaredError(),
+        "P_glass": keras.losses.BinaryCrossentropy(),
+        "Tg": keras.losses.MeanSquaredError(),
+        "Tx": keras.losses.MeanSquaredError(),
+        "Tl": keras.losses.MeanSquaredError(),
+        "Delta_Tx": keras.losses.MeanSquaredError(),
+        "Dc": keras.losses.MeanSquaredError(),
+        "E": keras.losses.MeanSquaredError(),
+        "rho": keras.losses.MeanSquaredError(),
+        "YS": keras.losses.MeanSquaredError(),
+        "UTS": keras.losses.MeanSquaredError(),
+        "elongation": keras.losses.MeanSquaredError(),
+        "composition": keras.losses.KLDivergence(),
+    }
+    # The model retains legacy output heads for artifact compatibility, but the
+    # HEA configuration only enumerates trainable HEA tasks. Every unconfigured
+    # output is compiled with zero weight instead of remaining a required config key.
+    loss_weights = {
+        task: float(config.training.task_loss_weights.get(task, 0.0)) for task in losses
+    }
     for task in data.task_means:
         if task not in data.active_tasks:
             loss_weights[task] = 0.0
+    if data.alloy_descriptor_columns:
+        losses["alloy_descriptors"] = keras.losses.MeanSquaredError()
+        loss_weights["alloy_descriptors"] = config.training.alloy_descriptor_loss_weight
+    losses[primary_task] = primary_loss
     model.compile(
         optimizer=keras.optimizers.Adam(learning_rate=config.training.learning_rate),
-        loss={
-            "hardness": hardness_loss,
-            "P_glass": keras.losses.BinaryCrossentropy(),
-            "Tg": keras.losses.MeanSquaredError(),
-            "Tx": keras.losses.MeanSquaredError(),
-            "Tl": keras.losses.MeanSquaredError(),
-            "Delta_Tx": keras.losses.MeanSquaredError(),
-            "Dc": keras.losses.MeanSquaredError(),
-            "E": keras.losses.MeanSquaredError(),
-            "rho": keras.losses.MeanSquaredError(),
-            "composition": keras.losses.KLDivergence(),
-        },
+        loss=losses,
         loss_weights=loss_weights,
     )
     beta_controllers: list[BetaController] = []
@@ -334,6 +355,9 @@ def save_training_artifacts(
         task_scales=np.asarray([data.task_scales[name] for name in data.task_means]),
         active_tasks=np.asarray(data.active_tasks),
         task_label_counts=np.asarray([data.task_label_counts[name] for name in data.task_means]),
+        alloy_descriptor_columns=np.asarray(data.alloy_descriptor_columns),
+        alloy_descriptor_means=data.alloy_descriptor_means,
+        alloy_descriptor_scales=data.alloy_descriptor_scales,
         load_median=data.load_median,
     )
     np.savez(

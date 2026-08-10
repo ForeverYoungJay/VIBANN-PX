@@ -18,7 +18,10 @@ from VIBANN.model import (
 
 
 def _task_stats():
-    names = ("hardness", "P_glass", "Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho")
+    names = (
+        "hardness", "P_glass", "Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho",
+        "YS", "UTS", "elongation",
+    )
     means = {name: 0.0 for name in names}
     scales = {name: 1.0 for name in names}
     means["hardness"], scales["hardness"] = 1000.0, 200.0
@@ -52,7 +55,7 @@ def test_model_contract_and_simplex_decoder():
     assert output["composition"].shape == (3, 6)
     assert set(output) == {
         "hardness", "hardness_log_variance", "P_glass", "Tg", "Tx", "Tl",
-        "Delta_Tx", "Dc", "E", "rho", "composition"
+        "Delta_Tx", "Dc", "E", "rho", "YS", "UTS", "elongation", "composition"
     }
     assert np.allclose(output["composition"].numpy().sum(axis=1), 1.0)
 

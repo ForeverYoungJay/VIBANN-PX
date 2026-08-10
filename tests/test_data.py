@@ -1,5 +1,6 @@
 import numpy as np
 import pandas as pd
+import pytest
 
 from VIBANN.config import DataConfig
 from VIBANN.data import fit_global_state_schema, load_dataset, prepare_data, transform_global_state
@@ -99,6 +100,21 @@ def test_property_only_source_may_omit_load_column(tmp_path):
     assert loaded["Load"].isna().all()
 
 
+def test_load_dataset_rejects_compositions_outside_simplex_tolerance(tmp_path):
+    frame = pd.DataFrame({"B": [0.70], "Fe": [0.15], "YS": [500.0]})
+    path = tmp_path / "bad_simplex.csv"
+    frame.to_csv(path, index=False)
+    with pytest.raises(ValueError, match=r"simplex_tolerance=0.02.*sum=0.85"):
+        load_dataset(path, DataConfig(element_columns=("B", "Fe")))
+
+
+def test_prepare_data_accepts_and_normalizes_only_within_simplex_tolerance():
+    frame = _synthetic_frame()
+    frame.loc[0, ["B", "Fe", "Nb", "W", "Co"]] *= 1.01
+    data = prepare_data(frame, DataConfig(split_candidates=8, simplex_tolerance=0.02))
+    assert np.allclose(data.train.composition.sum(axis=1), 1.0)
+
+
 def test_metadata_and_source_are_not_elements_and_source_does_not_leak():
     frame = _synthetic_frame()
     frame["year"] = 2026
@@ -123,9 +139,7 @@ def test_configured_units_are_converted_to_canonical_units(tmp_path):
 
 
 def test_descriptor_table_is_aligned_and_standardized(tmp_path):
-    columns = ["atomic_radius", "metallic_radius", "electronegativity", "valence_electrons",
-               "vec", "melting_point", "cohesive_energy", "elastic_modulus", "density",
-               "electron_affinity", "period", "group"]
+    columns = list(DataConfig().descriptor_columns)
     descriptor = pd.DataFrame({"element": ["B", "Fe", "Nb", "W", "Co"]})
     for offset, column in enumerate(columns):
         descriptor[column] = np.arange(5, dtype=float) + offset
@@ -135,16 +149,14 @@ def test_descriptor_table_is_aligned_and_standardized(tmp_path):
         _synthetic_frame(),
         DataConfig(split_candidates=8, descriptor_path=str(path)),
     )
-    assert data.element_descriptors.shape == (5, 12)
+    assert data.element_descriptors.shape == (5, len(columns))
     assert data.element_edge_features.shape == (5, 5, 6)
     assert np.allclose(data.element_descriptors.mean(axis=0), 0.0, atol=1.0e-6)
 
 
 def test_mixing_enthalpy_populates_symmetric_edge_feature(tmp_path):
     elements = ["B", "Fe", "Nb", "W", "Co"]
-    descriptor_columns = ["atomic_radius", "metallic_radius", "electronegativity", "valence_electrons",
-                          "vec", "melting_point", "cohesive_energy", "elastic_modulus", "density",
-                          "electron_affinity", "period", "group"]
+    descriptor_columns = list(DataConfig().descriptor_columns)
     descriptor = pd.DataFrame({"element": elements})
     for offset, column in enumerate(descriptor_columns):
         descriptor[column] = np.arange(5, dtype=float) + offset

@@ -5,6 +5,7 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 *.egg-info/
+.git 2/
 outputs/
 attention_logs/
 *.keras

@@ -18,10 +18,11 @@ def test_config_round_trip(tmp_path):
     assert actual.model.chemical_latent_dim == 16
     assert actual.model.context_latent_dim == 4
     assert actual.model.hardness_exponent_min > 0.0
-    assert actual.data.process_numeric_columns == ("D_cast", "R_cool", "T_anneal", "t_anneal")
+    assert actual.data.process_numeric_columns == ("rolling_pct", "T_anneal", "t_anneal")
     assert actual.data.glass_probability_column == "P_glass"
+    assert actual.data.simplex_tolerance == 0.02
     assert set(actual.training.task_loss_weights) == {
-        "hardness", "P_glass", "Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho", "composition"
+        "YS", "UTS", "elongation", "composition"
     }
 
 

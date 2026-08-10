@@ -2079,7 +2079,7 @@ interval_widths = np.asarray(interval_widths, dtype=np.float32)
 
 abs_miscal = np.abs(coverage_probabilities - confidence_levels)
 mace = float(np.mean(abs_miscal))
-imce = float(np.trapz(abs_miscal, confidence_levels))
+imce = float(np.trapezoid(abs_miscal, confidence_levels))
 print(f"Calibration (HV): MACE={mace:.4f}, IMCE={imce:.4f}")
 
 # Reliability diagram

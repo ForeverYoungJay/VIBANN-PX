@@ -13,7 +13,7 @@ from tensorflow import keras
 from sklearn.isotonic import IsotonicRegression
 from sklearn.linear_model import LogisticRegression
 
-from .config import UncertaintyConfig
+from .config import CONTINUOUS_TASKS, UncertaintyConfig
 from .data import ArrayPartition, PreparedData, partition_model_inputs
 from .model import set_mc_dropout
 
@@ -27,6 +27,8 @@ class PredictiveDistribution:
     epistemic_variance: np.ndarray | None = None
     lower_quantile: np.ndarray | None = None
     upper_quantile: np.ndarray | None = None
+    quantile_levels: tuple[float, ...] = ()
+    quantile_values: np.ndarray | None = None
     uncertainty_kind: str = "total"
 
 
@@ -80,7 +82,7 @@ class UncertaintyCalibration:
     ) -> tf.Tensor:
         """TensorFlow equivalent of ``lower_bound`` for differentiable design."""
         if self.status != "available":
-            raise ValueError(f"Hardness calibration is unavailable: {self.status}.")
+            raise ValueError(f"Primary-task calibration is unavailable: {self.status}.")
         if self.mondrian_edges and self.mondrian_corrections:
             bins = tf.searchsorted(
                 tf.constant(self.mondrian_edges, dtype=mean.dtype), mean, side="right"
@@ -113,6 +115,13 @@ class ContinuousTaskCalibration:
         if self.status != "available":
             return np.full_like(mean, np.nan, dtype=np.float32)
         return mean - self.residual_quantile * sigma
+
+    def interval(self, mean: np.ndarray, sigma: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        if self.status != "available":
+            unavailable = np.full_like(mean, np.nan, dtype=np.float32)
+            return unavailable, unavailable.copy()
+        radius = self.residual_quantile * sigma
+        return mean - radius, mean + radius
 
 
 @dataclass(frozen=True)
@@ -247,12 +256,38 @@ def predict_output_samples(
     return outputs
 
 
-def _hardness_outputs(output: object) -> tuple[tf.Tensor, tf.Tensor]:
-    if not isinstance(output, dict):
-        raise TypeError("A heteroscedastic model must return a dictionary of outputs.")
-    if "hardness" not in output or "hardness_log_variance" not in output:
-        raise ValueError("Model is missing hardness mean or log-variance output.")
-    return tf.convert_to_tensor(output["hardness"]), tf.convert_to_tensor(output["hardness_log_variance"])
+def continuous_distribution_from_outputs(
+    outputs: list[dict[str, np.ndarray]],
+    task: str,
+    task_mean: float,
+    task_scale: float,
+    sigma_epsilon: float = 1.0e-6,
+) -> PredictiveDistribution:
+    """Combine saved ensemble/MC outputs for one Gaussian auxiliary task."""
+    if not outputs:
+        raise ValueError("At least one prediction output is required.")
+    samples = np.asarray([
+        np.asarray(output[task], dtype=np.float64).reshape(-1) * task_scale + task_mean
+        for output in outputs
+    ])
+    epistemic = np.var(samples, axis=0, ddof=0)
+    variance_name = f"{task}_log_variance"
+    if all(variance_name in output for output in outputs):
+        aleatoric = np.mean([
+            np.exp(np.clip(np.asarray(output[variance_name]).reshape(-1), -12.0, 12.0))
+            * task_scale**2 for output in outputs
+        ], axis=0)
+    else:
+        aleatoric = np.zeros(samples.shape[1], dtype=np.float64)
+    total = np.maximum(epistemic + aleatoric, sigma_epsilon**2)
+    return PredictiveDistribution(
+        samples=samples.astype(np.float32),
+        mean=samples.mean(axis=0).astype(np.float32),
+        standard_deviation=np.sqrt(total).astype(np.float32),
+        aleatoric_variance=aleatoric.astype(np.float32),
+        epistemic_variance=epistemic.astype(np.float32),
+        uncertainty_kind="total",
+    )
 
 
 def combine_ensemble_predictions(
@@ -283,13 +318,14 @@ def combine_ensemble_predictions(
 def ensemble_predict(
     models: list[keras.Model] | tuple[keras.Model, ...],
     model_inputs: dict[str, np.ndarray],
-    hardness_mean: float,
-    hardness_scale: float,
+    task_mean: float,
+    task_scale: float,
     batch_size: int = 512,
     alpha: float = 0.10,
     expand_cqr_with_epistemic: bool = True,
+    task: str = "YS",
 ) -> PredictiveDistribution:
-    """Combine independent heteroscedastic members in physical HV units.
+    """Combine independent primary-task predictions in physical units.
 
     ``E[sigma_k^2]`` is aleatoric variance and ``Var(mu_k)`` is epistemic
     variance.  Their sum defines the uncertainty used by conformal calibration
@@ -307,35 +343,48 @@ def ensemble_predict(
     member_variances: list[np.ndarray] = []
     member_lower: list[np.ndarray] = []
     member_upper: list[np.ndarray] = []
-    scale = float(hardness_scale)
+    member_quantiles: dict[str, list[np.ndarray]] = {}
+    scale = float(task_scale)
     for model in members:
         set_mc_dropout(model, False)
         means: list[np.ndarray] = []
         variances: list[np.ndarray] = []
         lower_batches: list[np.ndarray] = []
         upper_batches: list[np.ndarray] = []
+        quantile_batches: dict[str, list[np.ndarray]] = {}
         for inputs in dataset:
             output = model(inputs, training=False)
             if not isinstance(output, dict):
                 raise TypeError("VIBANN model output must be a dictionary.")
-            mean_scaled = tf.convert_to_tensor(output["hardness"])
+            mean_scaled = tf.convert_to_tensor(output[task])
             means.append(tf.reshape(mean_scaled, (-1,)).numpy())
-            if "hardness_log_variance" in output:
-                log_variance_scaled = tf.convert_to_tensor(output["hardness_log_variance"])
+            variance_name = f"{task}_log_variance"
+            if variance_name in output:
+                log_variance_scaled = tf.convert_to_tensor(output[variance_name])
                 variances.append(tf.exp(tf.clip_by_value(tf.reshape(log_variance_scaled, (-1,)), -12.0, 12.0)).numpy())
             else:
-                lower_name = f"hardness_q{int(round(50 * alpha)):02d}"
-                upper_name = f"hardness_q{int(round(100 * (1.0 - alpha / 2.0))):02d}"
+                lower_name = f"{task}_q{int(round(50 * alpha)):02d}"
+                upper_name = f"{task}_q{int(round(100 * (1.0 - alpha / 2.0))):02d}"
                 if lower_name not in output or upper_name not in output:
                     raise ValueError(f"CQR model must expose {lower_name} and {upper_name}.")
                 lower_batches.append(tf.reshape(output[lower_name], (-1,)).numpy())
                 upper_batches.append(tf.reshape(output[upper_name], (-1,)).numpy())
-        member_means.append(np.concatenate(means) * scale + float(hardness_mean))
+                for name, value in output.items():
+                    suffix = name.removeprefix(f"{task}_q")
+                    if name.startswith(f"{task}_q") and suffix.isdigit():
+                        quantile_batches.setdefault(name, []).append(
+                            tf.reshape(value, (-1,)).numpy()
+                        )
+        member_means.append(np.concatenate(means) * scale + float(task_mean))
         if variances:
             member_variances.append(np.concatenate(variances) * scale**2)
         if lower_batches:
-            member_lower.append(np.concatenate(lower_batches) * scale + float(hardness_mean))
-            member_upper.append(np.concatenate(upper_batches) * scale + float(hardness_mean))
+            member_lower.append(np.concatenate(lower_batches) * scale + float(task_mean))
+            member_upper.append(np.concatenate(upper_batches) * scale + float(task_mean))
+            for name, batches in quantile_batches.items():
+                member_quantiles.setdefault(name, []).append(
+                    np.concatenate(batches) * scale + float(task_mean)
+                )
     if member_variances:
         return combine_ensemble_predictions(np.asarray(member_means), np.asarray(member_variances))
     means_array = np.asarray(member_means)
@@ -346,11 +395,17 @@ def ensemble_predict(
         expansion = NormalDist().inv_cdf(1.0 - alpha / 2.0) * np.sqrt(epistemic)
         lower = lower - expansion
         upper = upper + expansion
+    quantile_names = sorted(member_quantiles, key=lambda name: int(name.rsplit("q", 1)[1]))
+    quantile_levels = tuple(int(name.rsplit("q", 1)[1]) / 100.0 for name in quantile_names)
+    quantile_values = np.asarray([
+        np.mean(np.asarray(member_quantiles[name]), axis=0) for name in quantile_names
+    ], dtype=np.float32)
     return PredictiveDistribution(
         samples=means_array.astype(np.float32), mean=means_array.mean(axis=0).astype(np.float32),
         standard_deviation=np.sqrt(epistemic).astype(np.float32),
         epistemic_variance=epistemic.astype(np.float32),
         lower_quantile=lower.astype(np.float32), upper_quantile=upper.astype(np.float32),
+        quantile_levels=quantile_levels, quantile_values=quantile_values,
         uncertainty_kind="epistemic",
     )
 
@@ -358,13 +413,14 @@ def ensemble_predict(
 def mc_predict(
     model: keras.Model,
     model_inputs: dict[str, np.ndarray],
-    hardness_mean: float,
-    hardness_scale: float,
+    task_mean: float,
+    task_scale: float,
     passes: int,
     seed: int = 1,
     batch_size: int = 512,
     alpha: float = 0.10,
     expand_cqr_with_epistemic: bool = True,
+    task: str = "YS",
 ) -> PredictiveDistribution:
     """Sample epistemic predictions with dropout active and BN frozen."""
     if passes < 2:
@@ -391,6 +447,7 @@ def mc_predict(
     aleatoric_samples = np.full((passes, sample_count), np.nan, dtype=np.float32)
     lower_samples = np.full((passes, sample_count), np.nan, dtype=np.float32)
     upper_samples = np.full((passes, sample_count), np.nan, dtype=np.float32)
+    quantile_samples: dict[str, list[np.ndarray]] = {}
     toggled = set_mc_dropout(model, True)
     if toggled == 0:
         raise RuntimeError("The model contains no MCDropout layers.")
@@ -401,31 +458,43 @@ def mc_predict(
             variance_batches: list[np.ndarray] = []
             lower_batches: list[np.ndarray] = []
             upper_batches: list[np.ndarray] = []
+            quantile_batches: dict[str, list[np.ndarray]] = {}
             for inputs in dataset:
                 output = model(inputs, training=False)
                 if not isinstance(output, dict):
                     raise TypeError("VIBANN model output must be a dictionary.")
-                scaled = tf.convert_to_tensor(output["hardness"])
+                scaled = tf.convert_to_tensor(output[task])
                 scaled = tf.reshape(scaled, (-1,))
                 batches.append(scaled.numpy().astype(np.float32))
-                if "hardness_log_variance" in output:
-                    log_variance = tf.convert_to_tensor(output["hardness_log_variance"])
+                variance_name = f"{task}_log_variance"
+                if variance_name in output:
+                    log_variance = tf.convert_to_tensor(output[variance_name])
                     variance_batches.append(
                         (tf.exp(tf.clip_by_value(tf.reshape(log_variance, (-1,)), -12.0, 12.0)).numpy()
-                         * hardness_scale**2).astype(np.float32)
+                         * task_scale**2).astype(np.float32)
                     )
                 else:
-                    lower_name = f"hardness_q{int(round(50 * alpha)):02d}"
-                    upper_name = f"hardness_q{int(round(100 * (1.0 - alpha / 2.0))):02d}"
+                    lower_name = f"{task}_q{int(round(50 * alpha)):02d}"
+                    upper_name = f"{task}_q{int(round(100 * (1.0 - alpha / 2.0))):02d}"
                     lower_batches.append(tf.reshape(output[lower_name], (-1,)).numpy())
                     upper_batches.append(tf.reshape(output[upper_name], (-1,)).numpy())
+                    for name, value in output.items():
+                        suffix = name.removeprefix(f"{task}_q")
+                        if name.startswith(f"{task}_q") and suffix.isdigit():
+                            quantile_batches.setdefault(name, []).append(
+                                tf.reshape(value, (-1,)).numpy()
+                            )
             scaled_prediction = np.concatenate(batches)
-            samples[pass_index] = scaled_prediction * hardness_scale + hardness_mean
+            samples[pass_index] = scaled_prediction * task_scale + task_mean
             if variance_batches:
                 aleatoric_samples[pass_index] = np.concatenate(variance_batches)
             if lower_batches:
-                lower_samples[pass_index] = np.concatenate(lower_batches) * hardness_scale + hardness_mean
-                upper_samples[pass_index] = np.concatenate(upper_batches) * hardness_scale + hardness_mean
+                lower_samples[pass_index] = np.concatenate(lower_batches) * task_scale + task_mean
+                upper_samples[pass_index] = np.concatenate(upper_batches) * task_scale + task_mean
+                for name, batches_for_quantile in quantile_batches.items():
+                    quantile_samples.setdefault(name, []).append(
+                        np.concatenate(batches_for_quantile) * task_scale + task_mean
+                    )
     finally:
         set_mc_dropout(model, False)
     epistemic = samples.var(axis=0, ddof=0)
@@ -442,6 +511,14 @@ def mc_predict(
             expansion = NormalDist().inv_cdf(1.0 - alpha / 2.0) * np.sqrt(epistemic)
             lower_quantile -= expansion
             upper_quantile += expansion
+    quantile_names = sorted(quantile_samples, key=lambda name: int(name.rsplit("q", 1)[1]))
+    quantile_levels = tuple(int(name.rsplit("q", 1)[1]) / 100.0 for name in quantile_names)
+    quantile_values = (
+        np.asarray([
+            np.mean(np.asarray(quantile_samples[name]), axis=0) for name in quantile_names
+        ], dtype=np.float32)
+        if quantile_names else None
+    )
     return PredictiveDistribution(
         samples=samples,
         mean=samples.mean(axis=0).astype(np.float32),
@@ -450,6 +527,8 @@ def mc_predict(
         epistemic_variance=epistemic.astype(np.float32),
         lower_quantile=lower_quantile,
         upper_quantile=upper_quantile,
+        quantile_levels=quantile_levels,
+        quantile_values=quantile_values,
         uncertainty_kind="total" if aleatoric is not None else "epistemic",
     )
 
@@ -486,28 +565,39 @@ def _mondrian_parameters(
 def calibrate_uncertainty(
     model: keras.Model | list[keras.Model] | tuple[keras.Model, ...],
     calibration: ArrayPartition,
-    hardness_mean: float,
-    hardness_scale: float,
+    task: str,
+    task_mean: float,
+    task_scale: float,
     config: UncertaintyConfig = UncertaintyConfig(),
     seed: int = 1,
+    calibration_mask: np.ndarray | None = None,
 ) -> tuple[UncertaintyCalibration, PredictiveDistribution]:
     """Calibrate predictive scale using only reserved calibration observations."""
     members = tuple(model) if isinstance(model, (list, tuple)) else (model,)
     if len(members) > 1:
         distribution = ensemble_predict(
-            members, partition_model_inputs(calibration), hardness_mean, hardness_scale, alpha=config.alpha,
+            members, partition_model_inputs(calibration), task_mean, task_scale, alpha=config.alpha,
             expand_cqr_with_epistemic=config.expand_cqr_with_epistemic,
+            task=task,
         )
     else:
         distribution = mc_predict(
-            members[0], partition_model_inputs(calibration), hardness_mean, hardness_scale,
+            members[0], partition_model_inputs(calibration), task_mean, task_scale,
             config.calibration_passes, seed, alpha=config.alpha,
             expand_cqr_with_epistemic=config.expand_cqr_with_epistemic,
+            task=task,
         )
-    observed_mask = calibration.task_masks["hardness"].astype(bool)
+    observed_mask = calibration.task_masks[task].astype(bool)
+    if calibration_mask is not None:
+        selected = np.asarray(calibration_mask, dtype=bool).reshape(-1)
+        if selected.shape != observed_mask.shape:
+            raise ValueError("calibration_mask must match the calibration partition length.")
+        observed_mask &= selected
     if observed_mask.sum() < 2:
-        raise ValueError("Uncertainty calibration requires at least two observed calibration hardness labels.")
-    observed_values = calibration.hardness[observed_mask]
+        raise ValueError(f"Uncertainty calibration requires at least two observed {task} labels.")
+    observed_values = (
+        calibration.task_targets[task][observed_mask] * task_scale + task_mean
+    )
     n = int(observed_values.size)
     status = "available" if n >= config.minimum_calibration_labels else "unavailable_insufficient_labels"
     if distribution.lower_quantile is not None and distribution.upper_quantile is not None:
@@ -555,6 +645,7 @@ def calibrate_multitask(
     data: PreparedData,
     config: UncertaintyConfig = UncertaintyConfig(),
     seed: int = 1,
+    calibration_mask: np.ndarray | None = None,
 ) -> MultitaskCalibration:
     """Fit task-appropriate calibration using only the reserved calibration split."""
     inputs = partition_model_inputs(data.calibration)
@@ -562,10 +653,20 @@ def calibrate_multitask(
         models, inputs, config.calibration_passes, seed=seed, batch_size=512
     )
     continuous: dict[str, ContinuousTaskCalibration] = {}
-    for task in ("Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho"):
+    selected_calibration = (
+        np.ones(len(data.calibration.row_index), dtype=bool)
+        if calibration_mask is None else np.asarray(calibration_mask, dtype=bool).reshape(-1)
+    )
+    if selected_calibration.shape != (len(data.calibration.row_index),):
+        raise ValueError("calibration_mask must match the calibration partition length.")
+    for task in CONTINUOUS_TASKS:
+        # The primary task has the stronger CQR/Mondrian calibration path and
+        # must not be duplicated as a weaker global residual multiplier.
+        if task in {"hardness", data.primary_task}:
+            continue
         if task not in data.active_tasks:
             continue
-        observed = data.calibration.task_masks[task].astype(bool)
+        observed = data.calibration.task_masks[task].astype(bool) & selected_calibration
         n = int(observed.sum())
         member_mean_scaled = np.asarray(
             [np.asarray(output[task]).reshape(-1) for output in outputs], dtype=np.float64
@@ -593,7 +694,7 @@ def calibrate_multitask(
 
     probability: ProbabilityCalibration | None = None
     if "P_glass" in data.active_tasks:
-        observed = data.calibration.task_masks["P_glass"].astype(bool)
+        observed = data.calibration.task_masks["P_glass"].astype(bool) & selected_calibration
         raw_labels = data.calibration.task_targets["P_glass"][observed]
         is_binary = bool(np.all((raw_labels == 0.0) | (raw_labels == 1.0)))
         labels = raw_labels.astype(np.int32)
@@ -660,19 +761,22 @@ def calibrate_multitask(
 def predict_partition(
     model: keras.Model | list[keras.Model] | tuple[keras.Model, ...],
     partition: ArrayPartition,
-    hardness_mean: float,
-    hardness_scale: float,
+    task: str,
+    task_mean: float,
+    task_scale: float,
     config: UncertaintyConfig = UncertaintyConfig(),
     seed: int = 1,
 ) -> PredictiveDistribution:
     members = tuple(model) if isinstance(model, (list, tuple)) else (model,)
     if len(members) > 1:
         return ensemble_predict(
-            members, partition_model_inputs(partition), hardness_mean, hardness_scale, alpha=config.alpha,
+            members, partition_model_inputs(partition), task_mean, task_scale, alpha=config.alpha,
             expand_cqr_with_epistemic=config.expand_cqr_with_epistemic,
+            task=task,
         )
     return mc_predict(
-        members[0], partition_model_inputs(partition), hardness_mean, hardness_scale,
+        members[0], partition_model_inputs(partition), task_mean, task_scale,
         config.evaluation_passes, seed, alpha=config.alpha,
         expand_cqr_with_epistemic=config.expand_cqr_with_epistemic,
+        task=task,
     )

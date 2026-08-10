@@ -1,78 +1,62 @@
 {
-  "base_config": "configs/paper_baseline.json",
+  "base_config": "configs/new_hea_dataset.json",
   "experiments": {
-    "full": {
-      "model": {
-        "composition_encoder": "element_transformer",
-        "use_vib": true,
-        "factorized_latent": true,
-        "decoder_type": "sparse_simplex",
-        "hardness_uncertainty_mode": "cqr",
-        "disentangle_weight": 0.0001,
-        "use_physical_edge_bias": true,
-        "use_process_context": true
-      },
-      "uncertainty": {"backend": "deep_ensemble", "mondrian_bins": 2}
-    },
-    "composition_mlp_instead_of_element_transformer": {
+    "full_model": {},
+    "composition_mlp": {
       "model": {"composition_encoder": "composition_mlp"}
     },
-    "deterministic_instead_of_vib_latent": {
+    "deterministic_latent": {
       "model": {"use_vib": false}
     },
-    "single_instead_of_factorized_latent": {
+    "single_latent": {
       "model": {"factorized_latent": false}
     },
-    "softmax_instead_of_sparse_simplex_decoder": {
+    "softmax_decoder": {
       "model": {"decoder_type": "softmax"}
     },
-    "mc_dropout_instead_of_deep_ensemble": {
+    "mc_dropout": {
       "training": {"seeds": [1]},
       "uncertainty": {"backend": "mc_dropout"}
     },
-    "gaussian_nll_instead_of_cqr": {
-      "model": {"hardness_uncertainty_mode": "gaussian_nll"}
+    "no_process_context": {
+      "model": {"use_process_context": false}
     },
-    "gaussian_nll_global_conformal": {
-      "model": {"hardness_uncertainty_mode": "gaussian_nll"},
+    "no_disentanglement_penalty": {
+      "model": {"disentangle_weight": 0.0}
+    },
+    "gaussian_primary_uq": {
+      "model": {"primary_uncertainty_mode": "gaussian_nll"}
+    },
+    "global_conformal": {
       "uncertainty": {"mondrian_bins": 1}
     },
     "no_physical_edge_bias": {
       "model": {"use_physical_edge_bias": false}
     },
-    "no_process_context": {
-      "model": {"use_process_context": false}
+    "no_tail_aware_primary_loss": {
+      "training": {"use_tail_aware_primary_loss": false}
     },
-    "no_disentangle_regularizer": {
-      "model": {"disentangle_weight": 0.0}
+    "no_alloy_descriptor_supervision": {
+      "training": {"alloy_descriptor_loss_weight": 0.0}
     },
-    "hardness_only": {
+    "single_task_ys": {
       "training": {
         "task_loss_weights": {
-          "hardness": 1.0,
-          "P_glass": 0.0,
-          "Tg": 0.0,
-          "Tx": 0.0,
-          "Tl": 0.0,
-          "Delta_Tx": 0.0,
-          "Dc": 0.0,
-          "E": 0.0,
-          "rho": 0.0,
+          "YS": 1.0,
+          "UTS": 0.0,
+          "elongation": 0.0,
           "composition": 0.5
         }
+      },
+      "design": {
+        "objective_weights": {"YS": 1.0, "UTS": 0.0, "elongation": 0.0}
       }
     },
     "no_family_frequency_weighting": {
       "data": {"family_frequency_weighting": false}
     },
-    "global_instead_of_mondrian_conformal": {
-      "uncertainty": {"mondrian_bins": 1}
-    },
-    "no_gfa_consistency": {
-      "training": {"gfa_consistency_weight": 0.0}
-    },
-    "no_tail_aware_hardness_loss": {
-      "training": {"use_tail_aware_hardness_loss": false}
+    "weighted_sum_refinement": {
+      "design": {"refinement_scalarization": "weighted_sum"}
     }
   }
 }

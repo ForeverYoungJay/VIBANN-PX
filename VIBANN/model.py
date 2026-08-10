@@ -235,6 +235,63 @@ class HardnessPointWithinBand(keras.layers.Layer):
 
 
 @keras.utils.register_keras_serializable(package="VIBANN")
+class PositiveQuantileHead(keras.layers.Layer):
+    """Positive, globally non-crossing quantiles for a static material property."""
+
+    def __init__(self, mean: float, scale: float, quantiles: tuple[float, ...], **kwargs: Any):
+        super().__init__(**kwargs)
+        self.mean = float(mean)
+        self.scale = float(scale)
+        self.quantiles = tuple(float(value) for value in quantiles)
+        self.head = keras.layers.Dense(len(self.quantiles), name="increments")
+
+    def call(self, latent: tf.Tensor) -> tuple[tf.Tensor, ...]:
+        raw = self.head(latent)
+        scale = tf.cast(max(self.scale, 1.0e-8), raw.dtype)
+        multipliers = tf.concat([
+            tf.ones((1,), dtype=raw.dtype),
+            tf.fill((len(self.quantiles) - 1,), tf.cast(0.05, raw.dtype)),
+        ], axis=0)
+        physical = tf.cumsum(tf.nn.softplus(raw) * scale * multipliers[None, :], axis=-1)
+        standardized = (physical - tf.cast(self.mean, raw.dtype)) / scale
+        outputs = tuple(
+            tf.expand_dims(standardized[:, index], -1) for index in range(len(self.quantiles))
+        )
+        return outputs + (physical,)
+
+    def get_config(self) -> dict[str, Any]:
+        return {
+            **super().get_config(),
+            "mean": self.mean,
+            "scale": self.scale,
+            "quantiles": self.quantiles,
+        }
+
+
+@keras.utils.register_keras_serializable(package="VIBANN")
+class PrimaryPointWithinBand(keras.layers.Layer):
+    """Tail-adaptive point estimate structurally bounded by two quantiles."""
+
+    def __init__(self, lower_index: int, upper_index: int, **kwargs: Any):
+        super().__init__(**kwargs)
+        self.lower_index = int(lower_index)
+        self.upper_index = int(upper_index)
+        self.gate = keras.layers.Dense(1, activation="sigmoid", name="gate")
+
+    def call(self, inputs: tuple[tf.Tensor, tf.Tensor, tf.Tensor]) -> tf.Tensor:
+        latent, lower, upper = inputs
+        gate = self.gate(tf.stop_gradient(latent))
+        return tf.stop_gradient(lower) + gate * (tf.stop_gradient(upper) - tf.stop_gradient(lower))
+
+    def get_config(self) -> dict[str, Any]:
+        return {
+            **super().get_config(),
+            "lower_index": self.lower_index,
+            "upper_index": self.upper_index,
+        }
+
+
+@keras.utils.register_keras_serializable(package="VIBANN")
 class PositivePhysicalHead(keras.layers.Layer):
     """Predict a positive physical property and return its standardized value."""
 
@@ -281,6 +338,74 @@ class OrderedThermalHead(keras.layers.Layer):
 
 
 @keras.utils.register_keras_serializable(package="VIBANN")
+class OrderedStrengthHead(keras.layers.Layer):
+    """Guarantee positive yield strength and UTS >= YS in physical units."""
+
+    def __init__(self, task_means: dict[str, float], task_scales: dict[str, float], **kwargs: Any):
+        super().__init__(**kwargs)
+        self.task_means = {key: float(task_means[key]) for key in ("YS", "UTS")}
+        self.task_scales = {key: float(task_scales[key]) for key in ("YS", "UTS")}
+        self.head = keras.layers.Dense(2, name="raw")
+
+    def call(self, latent: tf.Tensor) -> tuple[tf.Tensor, tf.Tensor]:
+        raw = self.head(latent)
+        ln2 = np.log(2.0)
+        ys_ref = max(abs(self.task_means["YS"]), self.task_scales["YS"], 1.0) / ln2
+        gap_ref = max(
+            self.task_means["UTS"] - self.task_means["YS"],
+            self.task_scales["UTS"],
+            1.0,
+        ) / ln2
+        ys_physical = tf.nn.softplus(raw[:, 0:1]) * tf.cast(ys_ref, raw.dtype)
+        uts_physical = ys_physical + tf.nn.softplus(raw[:, 1:2]) * tf.cast(gap_ref, raw.dtype)
+        ys = (ys_physical - self.task_means["YS"]) / self.task_scales["YS"]
+        uts = (uts_physical - self.task_means["UTS"]) / self.task_scales["UTS"]
+        return ys, uts
+
+    def get_config(self) -> dict[str, Any]:
+        return {
+            **super().get_config(),
+            "task_means": self.task_means,
+            "task_scales": self.task_scales,
+        }
+
+
+@keras.utils.register_keras_serializable(package="VIBANN")
+class UltimateStrengthAboveYieldHead(keras.layers.Layer):
+    """Predict UTS while structurally enforcing UTS >= a supplied YS value."""
+
+    def __init__(self, task_means: dict[str, float], task_scales: dict[str, float], **kwargs: Any):
+        super().__init__(**kwargs)
+        self.task_means = {key: float(task_means[key]) for key in ("YS", "UTS")}
+        self.task_scales = {key: float(task_scales[key]) for key in ("YS", "UTS")}
+        self.gap = keras.layers.Dense(1, name="gap")
+
+    def call(self, inputs: tuple[tf.Tensor, tf.Tensor]) -> tf.Tensor:
+        latent, ys_scaled = inputs
+        # UTS supervision must not move the primary YS point head. The forward
+        # relation remains exact, while shared representation learning still
+        # occurs through the independent UTS gap branch.
+        ys_scaled = tf.stop_gradient(ys_scaled)
+        ys_physical = ys_scaled * self.task_scales["YS"] + self.task_means["YS"]
+        reference = max(
+            self.task_means["UTS"] - self.task_means["YS"],
+            self.task_scales["UTS"],
+            1.0,
+        ) / np.log(2.0)
+        uts_physical = ys_physical + tf.nn.softplus(self.gap(latent)) * tf.cast(
+            reference, latent.dtype
+        )
+        return (uts_physical - self.task_means["UTS"]) / self.task_scales["UTS"]
+
+    def get_config(self) -> dict[str, Any]:
+        return {
+            **super().get_config(),
+            "task_means": self.task_means,
+            "task_scales": self.task_scales,
+        }
+
+
+@keras.utils.register_keras_serializable(package="VIBANN")
 class DisentangledFusion(keras.layers.Layer):
     """Optional cross-covariance penalty; input separation remains structural."""
 
@@ -304,12 +429,7 @@ class DisentangledFusion(keras.layers.Layer):
 
 @keras.utils.register_keras_serializable(package="VIBANN")
 class HeteroscedasticVIBANN(keras.Model):
-    """Functional model whose hardness objective is Gaussian NLL.
-
-    The public ``hardness`` output remains the predictive mean so existing
-    analysis code does not need to unpack a distribution tensor.  The paired
-    ``hardness_log_variance`` output is consumed here during fitting.
-    """
+    """Functional model with a configurable CQR or Gaussian primary task."""
 
     def compute_loss(self, x=None, y=None, y_pred=None, sample_weight=None, training=True):
         compiled_predictions = y_pred
@@ -323,31 +443,32 @@ class HeteroscedasticVIBANN(keras.Model):
         )
         if not isinstance(y, dict) or not isinstance(y_pred, dict):
             return base_loss
-        target = tf.cast(y["hardness"], y_pred["hardness"].dtype)
-        mean = y_pred["hardness"]
-        mode = getattr(self, "_hardness_uncertainty_mode", "gaussian_nll")
+        primary = str(getattr(self, "_primary_task", "YS"))
+        target = tf.cast(y[primary], y_pred[primary].dtype)
+        mean = y_pred[primary]
+        mode = getattr(self, "_primary_uncertainty_mode", "gaussian_nll")
         if mode == "cqr":
             quantile_loss = tf.cast(0.0, mean.dtype)
-            hardness_weights = None if sample_weight is None else sample_weight.get("hardness")
-            if hardness_weights is not None:
-                hardness_weights = tf.cast(tf.reshape(hardness_weights, (-1, 1)), mean.dtype)
-            for quantile in getattr(self, "_hardness_quantiles", ()):
-                prediction = y_pred[f"hardness_q{int(round(100 * quantile)):02d}"]
+            primary_weights = None if sample_weight is None else sample_weight.get(primary)
+            if primary_weights is not None:
+                primary_weights = tf.cast(tf.reshape(primary_weights, (-1, 1)), mean.dtype)
+            for quantile in getattr(self, "_primary_quantiles", ()):
+                prediction = y_pred[f"{primary}_q{int(round(100 * quantile)):02d}"]
                 error = target - prediction
                 q = tf.cast(quantile, mean.dtype)
                 pinball = tf.maximum(q * error, (q - 1.0) * error)
-                if hardness_weights is not None:
-                    pinball = pinball * hardness_weights
+                if primary_weights is not None:
+                    pinball = pinball * primary_weights
                 quantile_loss += tf.reduce_mean(pinball)
             total_loss = base_loss + tf.cast(
                 getattr(self, "_quantile_loss_weight", 1.0), mean.dtype
             ) * quantile_loss
         else:
-            log_variance = tf.clip_by_value(y_pred["hardness_log_variance"], -12.0, 12.0)
+            log_variance = tf.clip_by_value(y_pred[f"{primary}_log_variance"], -12.0, 12.0)
             squared_error = tf.square(target - mean)
             mse = squared_error
             gaussian_nll = 0.5 * (log_variance + squared_error * tf.exp(-log_variance))
-            weights = None if sample_weight is None else sample_weight.get("hardness")
+            weights = None if sample_weight is None else sample_weight.get(primary)
             if weights is not None:
                 weights = tf.cast(tf.reshape(weights, (-1, 1)), mean.dtype)
                 denominator = tf.cast(tf.size(squared_error), mean.dtype)
@@ -356,9 +477,11 @@ class HeteroscedasticVIBANN(keras.Model):
             else:
                 mse = tf.reduce_mean(mse)
                 gaussian_nll = tf.reduce_mean(gaussian_nll)
-            hardness_weight = tf.cast(getattr(self, "_hardness_loss_weight", 1.0), mean.dtype)
-            total_loss = base_loss + hardness_weight * (gaussian_nll - mse)
+            primary_weight = tf.cast(getattr(self, "_primary_loss_weight", 1.0), mean.dtype)
+            total_loss = base_loss + primary_weight * (gaussian_nll - mse)
         for task in getattr(self, "_continuous_aleatoric_tasks", ()):
+            if task == primary:
+                continue
             variance_name = f"{task}_log_variance"
             if task not in y or task not in y_pred or variance_name not in y_pred:
                 continue
@@ -889,6 +1012,8 @@ def build_vibann(
     task_scales: dict[str, float],
     config: ModelConfig = ModelConfig(),
     embedding_matrix: np.ndarray | None = None,
+    primary_task: str = "YS",
+    alloy_descriptor_dim: int = 0,
 ) -> keras.Model:
     """Build a variable-element-token Transformer followed by the VIB."""
     if embedding_matrix is None:
@@ -980,40 +1105,46 @@ def build_vibann(
         )
         predictor_latent = keras.layers.Identity(name="predictor_latent_fusion")(chemical_latent)
 
-    hardness_hidden = _dense_block(predictor_latent, 64, config.dropout_rate, "hardness_1")
+    # Keep the historical load input serializable for old inference schemas.
+    # HEA strength is static, so it is connected only through an exact zero anchor.
+    predictor_latent = ZeroInputAnchor(name="legacy_load_anchor")((predictor_latent, load_raw))
+    primary_hidden = _dense_block(predictor_latent, 64, config.dropout_rate, "primary_1")
     auxiliary_outputs: dict[str, tf.Tensor] = {}
-    if config.hardness_uncertainty_mode == "cqr":
-        quantile_result = HardnessQuantileCurveLayer(
-            task_means["hardness"], task_scales["hardness"], config.hardness_quantiles,
-            config.hardness_exponent_min, config.hardness_exponent_max, name="hardness_quantiles",
-        )(hardness_hidden, load_raw)
+    if config.primary_uncertainty_mode == "cqr":
+        quantile_result = PositiveQuantileHead(
+            task_means[primary_task], task_scales[primary_task], config.primary_quantiles,
+            name=f"{primary_task}_quantiles",
+        )(primary_hidden)
         quantile_parameters = quantile_result[-1]
         quantile_outputs = quantile_result[:-1]
-        for quantile, output in zip(config.hardness_quantiles, quantile_outputs):
-            auxiliary_outputs[f"hardness_q{int(round(100 * quantile)):02d}"] = output
+        for quantile, output in zip(config.primary_quantiles, quantile_outputs):
+            auxiliary_outputs[f"{primary_task}_q{int(round(100 * quantile)):02d}"] = output
         median_index = next(
-            index for index, value in enumerate(config.hardness_quantiles) if abs(value - 0.50) < 1.0e-8
+            index for index, value in enumerate(config.primary_quantiles) if abs(value - 0.50) < 1.0e-8
         )
         upper_index = next(
-            index for index, value in enumerate(config.hardness_quantiles)
-            if abs(value - config.hardness_point_upper_quantile) < 1.0e-8
+            index for index, value in enumerate(config.primary_quantiles)
+            if abs(value - config.primary_point_upper_quantile) < 1.0e-8
         )
-        hardness, hardness_parameters = HardnessPointWithinBand(
-            len(config.hardness_quantiles), median_index, upper_index, name="hardness"
+        primary_prediction = PrimaryPointWithinBand(
+            median_index, upper_index, name=f"{primary_task}_primary_point"
         )((
-            hardness_hidden,
+            primary_hidden,
             quantile_outputs[median_index],
             quantile_outputs[upper_index],
-            quantile_parameters,
         ))
     else:
-        hardness, hardness_parameters = HardnessCurveLayer(
-            task_means["hardness"], task_scales["hardness"], config.hardness_exponent_min,
-            config.hardness_exponent_max, name="hardness",
-        )(hardness_hidden, load_raw)
-        auxiliary_outputs["hardness_log_variance"] = keras.layers.Dense(
-            1, bias_initializer=keras.initializers.Constant(-1.0), name="hardness_log_variance"
-        )(hardness_hidden)
+        primary_prediction = PositivePhysicalHead(
+            task_means[primary_task], task_scales[primary_task], name=f"{primary_task}_primary_point"
+        )(primary_hidden)
+        auxiliary_outputs[f"{primary_task}_log_variance"] = keras.layers.Dense(
+            1, bias_initializer=keras.initializers.Constant(-1.0),
+            name=f"{primary_task}_log_variance",
+        )(primary_hidden)
+
+    hardness = PositivePhysicalHead(
+        task_means["hardness"], task_scales["hardness"], name="hardness"
+    )(predictor_latent)
 
     glass_probability = keras.layers.Dense(1, activation="sigmoid", name="P_glass")(predictor_latent)
     tg, tx, tl, delta_tx = OrderedThermalHead(task_means, task_scales, name="thermal_order")(
@@ -1026,7 +1157,23 @@ def build_vibann(
     dc = PositivePhysicalHead(task_means["Dc"], task_scales["Dc"], name="Dc")(predictor_latent)
     elastic_modulus = PositivePhysicalHead(task_means["E"], task_scales["E"], name="E")(predictor_latent)
     density = PositivePhysicalHead(task_means["rho"], task_scales["rho"], name="rho")(predictor_latent)
+    if primary_task == "YS":
+        yield_strength = keras.layers.Identity(name="YS")(primary_prediction)
+        ultimate_strength = UltimateStrengthAboveYieldHead(
+            task_means, task_scales, name="UTS"
+        )((predictor_latent, yield_strength))
+    else:
+        yield_strength, ultimate_strength = OrderedStrengthHead(
+            task_means, task_scales, name="ordered_strength"
+        )(predictor_latent)
+        yield_strength = keras.layers.Identity(name="YS")(yield_strength)
+        ultimate_strength = keras.layers.Identity(name="UTS")(ultimate_strength)
+    elongation = PositivePhysicalHead(
+        task_means["elongation"], task_scales["elongation"], name="elongation"
+    )(predictor_latent)
     for task in config.continuous_aleatoric_tasks:
+        if task == primary_task:
+            continue
         auxiliary_outputs[f"{task}_log_variance"] = keras.layers.Dense(
             1, bias_initializer=keras.initializers.Constant(-1.0), name=f"{task}_log_variance"
         )(predictor_latent)
@@ -1045,6 +1192,29 @@ def build_vibann(
         )(decoded)
     else:
         reconstruction = SoftmaxSimplexDecoder(n_elements, name="composition")(decoded)
+    outputs: dict[str, tf.Tensor] = {
+        "hardness": hardness,
+        "P_glass": glass_probability,
+        "Tg": tg,
+        "Tx": tx,
+        "Tl": tl,
+        "Delta_Tx": delta_tx,
+        "Dc": dc,
+        "E": elastic_modulus,
+        "rho": density,
+        "YS": yield_strength,
+        "UTS": ultimate_strength,
+        "elongation": elongation,
+        "composition": reconstruction,
+        **auxiliary_outputs,
+    }
+    if alloy_descriptor_dim > 0:
+        # These dataset-level physics descriptors supervise chemistry only.
+        # They are intentionally outputs, not inputs, so inverse-designed
+        # compositions do not require unavailable precomputed descriptors.
+        outputs["alloy_descriptors"] = keras.layers.Dense(
+            alloy_descriptor_dim, name="alloy_descriptors"
+        )(chemical_latent)
     model = HeteroscedasticVIBANN(
         inputs={
             "element_ids": element_ids,
@@ -1056,28 +1226,14 @@ def build_vibann(
             "global_categorical": global_categorical,
             "load_raw": load_raw,
         },
-        outputs={
-            "hardness": hardness,
-            "P_glass": glass_probability,
-            "Tg": tg,
-            "Tx": tx,
-            "Tl": tl,
-            "Delta_Tx": delta_tx,
-            "Dc": dc,
-            "E": elastic_modulus,
-            "rho": density,
-            "composition": reconstruction,
-            **auxiliary_outputs,
-        },
+        outputs=outputs,
         name="FactorizedHierarchicalVIBANN" if config.factorized_latent else "SingleLatentVIBANN",
     )
     model._vibann_attention_weights = attention_weights
     model._vibann_pair_attention_weights = pair_attention_weights
-    model._vibann_hardness_parameters = hardness_parameters
-    if config.hardness_uncertainty_mode == "cqr":
-        model._vibann_hardness_quantile_parameters = quantile_parameters
-    model._hardness_uncertainty_mode = config.hardness_uncertainty_mode
-    model._hardness_quantiles = config.hardness_quantiles
+    model._primary_task = primary_task
+    model._primary_uncertainty_mode = config.primary_uncertainty_mode
+    model._primary_quantiles = config.primary_quantiles
     model._continuous_aleatoric_tasks = config.continuous_aleatoric_tasks
     model._composition_encoder = config.composition_encoder
     model._use_vib = config.use_vib
@@ -1176,8 +1332,12 @@ CUSTOM_OBJECTS = {
     "HardnessCurveLayer": HardnessCurveLayer,
     "HardnessQuantileCurveLayer": HardnessQuantileCurveLayer,
     "HardnessPointWithinBand": HardnessPointWithinBand,
+    "PositiveQuantileHead": PositiveQuantileHead,
+    "PrimaryPointWithinBand": PrimaryPointWithinBand,
     "PositivePhysicalHead": PositivePhysicalHead,
     "OrderedThermalHead": OrderedThermalHead,
+    "OrderedStrengthHead": OrderedStrengthHead,
+    "UltimateStrengthAboveYieldHead": UltimateStrengthAboveYieldHead,
     "DisentangledFusion": DisentangledFusion,
     "HeteroscedasticVIBANN": HeteroscedasticVIBANN,
     "SparseSimplexDecoder": SparseSimplexDecoder,

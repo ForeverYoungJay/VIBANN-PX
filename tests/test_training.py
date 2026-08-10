@@ -40,7 +40,10 @@ def test_beta_controller_uses_epoch_mean_not_last_batch():
 
 
 def test_heteroscedastic_multitask_model_runs_one_training_step():
-    tasks = ("hardness", "P_glass", "Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho")
+    tasks = (
+        "hardness", "P_glass", "Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho",
+        "YS", "UTS", "elongation",
+    )
     means = {task: 0.0 for task in tasks}
     scales = {task: 1.0 for task in tasks}
     model = build_vibann(
@@ -50,7 +53,7 @@ def test_heteroscedastic_multitask_model_runs_one_training_step():
         np.zeros((5, 8), dtype=np.float32),
     )
     losses = {task: ("binary_crossentropy" if task == "P_glass" else "mse") for task in tasks}
-    losses["composition"] = tf.keras.losses.KLDivergence()
+    losses["composition"] = "kullback_leibler_divergence"
     model._hardness_loss_weight = 1.0
     model.compile(optimizer="adam", loss=losses)
     batch = 3

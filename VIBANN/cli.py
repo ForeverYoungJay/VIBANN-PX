@@ -10,7 +10,7 @@ import json
 import numpy as np
 import pandas as pd
 
-from .config import ExperimentConfig
+from .config import ExperimentConfig, SUPERVISED_TASKS
 from .data import (
     load_dataset,
     load_preprocessing_artifacts,
@@ -19,6 +19,7 @@ from .data import (
     prepare_inference_inputs,
 )
 from .evaluation import (
+    evaluate_continuous_distribution,
     evaluate_distribution,
     evaluate_multitask_predictions,
     multitask_prediction_table,
@@ -27,7 +28,9 @@ from .evaluation import (
 from .inverse_design import (
     build_design_space,
     calibrate_design_thresholds,
+    design_quality_metrics,
     evaluate_compositions,
+    limit_compositions_to_token_budget,
     rank_multiobjective_table,
     refine_latents,
     sample_candidates,
@@ -35,9 +38,97 @@ from .inverse_design import (
 from .training import load_ensemble_models, save_ensemble_artifacts, train_ensemble
 from .uncertainty import (
     PredictiveDistribution, calibrate_multitask, calibrate_uncertainty,
+    continuous_distribution_from_outputs,
     ensemble_predict, load_multitask_calibration, load_uncertainty_calibration,
     mc_predict, predict_output_samples, predict_partition,
 )
+
+
+def _subset_distribution(
+    distribution: PredictiveDistribution, selected: np.ndarray
+) -> PredictiveDistribution:
+    mask = np.asarray(selected, dtype=bool)
+    return PredictiveDistribution(
+        samples=distribution.samples[:, mask],
+        mean=distribution.mean[mask],
+        standard_deviation=distribution.standard_deviation[mask],
+        aleatoric_variance=(
+            None if distribution.aleatoric_variance is None else distribution.aleatoric_variance[mask]
+        ),
+        epistemic_variance=(
+            None if distribution.epistemic_variance is None else distribution.epistemic_variance[mask]
+        ),
+        lower_quantile=(
+            None if distribution.lower_quantile is None else distribution.lower_quantile[mask]
+        ),
+        upper_quantile=(
+            None if distribution.upper_quantile is None else distribution.upper_quantile[mask]
+        ),
+        quantile_levels=distribution.quantile_levels,
+        quantile_values=(
+            None if distribution.quantile_values is None else distribution.quantile_values[:, mask]
+        ),
+        uncertainty_kind=distribution.uncertainty_kind,
+    )
+
+
+def _source_group_diagnostics(frame: pd.DataFrame, data, data_config) -> tuple[dict, int]:
+    partitions = {
+        "train": data.train,
+        "validation": data.validation,
+        "calibration": data.calibration,
+        "test": data.test,
+    }
+    all_groups = np.concatenate([partition.group for partition in partitions.values()])
+    group_ids, group_counts = np.unique(all_groups, return_counts=True)
+    largest_group = int(group_ids[np.argmax(group_counts)])
+    total = len(frame)
+    target_fractions = {
+        "test": data_config.test_fraction,
+        "calibration": (1.0 - data_config.test_fraction) * data_config.calibration_fraction,
+        "validation": (
+            (1.0 - data_config.test_fraction)
+            * (1.0 - data_config.calibration_fraction)
+            * data_config.validation_fraction
+        ),
+    }
+    target_fractions["train"] = 1.0 - sum(target_fractions.values())
+    partition_summary: dict[str, dict[str, int | float | bool]] = {}
+    largest_location = "unknown"
+    for name, partition in partitions.items():
+        ids, counts = np.unique(partition.group, return_counts=True)
+        largest_rows = int(np.sum(partition.group == largest_group))
+        if largest_rows:
+            largest_location = name
+        partition_summary[name] = {
+            "rows": int(len(partition.row_index)),
+            "fraction": float(len(partition.row_index) / total),
+            "target_fraction": float(target_fractions[name]),
+            "fraction_deviation": float(len(partition.row_index) / total - target_fractions[name]),
+            "groups": int(ids.size),
+            "largest_local_group_rows": int(counts.max()),
+            "contains_largest_global_group": bool(largest_rows),
+        }
+    if data_config.source_column in frame:
+        source = frame[data_config.source_column].fillna("").astype(str).str.strip()
+        present_source = source != ""
+        source_rows = int(present_source.sum())
+        unique_sources = int(source[present_source].nunique())
+    else:
+        source_rows = unique_sources = 0
+    return {
+        "total_groups": int(group_ids.size),
+        "source_identified_rows": source_rows,
+        "source_missing_rows": int(total - source_rows),
+        "source_coverage_fraction": float(source_rows / total),
+        "unique_nonempty_sources": unique_sources,
+        "largest_group_id": largest_group,
+        "largest_group_rows": int(group_counts.max()),
+        "largest_group_fraction": float(group_counts.max() / total),
+        "largest_group_partition": largest_location,
+        "partitions": partition_summary,
+        "scope_note": "source leakage protection applies only to rows with a nonempty source_id",
+    }, largest_group
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -85,36 +176,34 @@ def _predict_command(args: argparse.Namespace) -> int:
     models = load_ensemble_models(args.model)
     frame = pd.read_csv(args.data)
     inputs, composition = prepare_inference_inputs(frame, artifacts, config.data)
+    table = pd.DataFrame(index=np.arange(len(frame)))
+    primary = config.data.primary_task
+    predict_primary = ensemble_predict if len(models) > 1 else mc_predict
     if len(models) > 1:
-        distribution = ensemble_predict(
-            models, inputs, artifacts.task_means["hardness"], artifacts.task_scales["hardness"],
+        distribution = predict_primary(
+            models, inputs, artifacts.task_means[primary], artifacts.task_scales[primary],
             alpha=config.uncertainty.alpha,
             expand_cqr_with_epistemic=config.uncertainty.expand_cqr_with_epistemic,
+            task=primary,
         )
     else:
-        distribution = mc_predict(
-            models[0], inputs, artifacts.task_means["hardness"], artifacts.task_scales["hardness"],
+        distribution = predict_primary(
+            models[0], inputs, artifacts.task_means[primary], artifacts.task_scales[primary],
             config.uncertainty.evaluation_passes, config.design.seed, alpha=config.uncertainty.alpha,
             expand_cqr_with_epistemic=config.uncertainty.expand_cqr_with_epistemic,
+            task=primary,
         )
-    table = pd.DataFrame({
-        "Load_used": inputs["load_raw"].reshape(-1),
-        "predicted_HV": distribution.mean,
-    })
-    table[f"{distribution.uncertainty_kind}_sigma_HV"] = distribution.standard_deviation
-    if distribution.aleatoric_variance is not None:
-        table["aleatoric_sigma_HV"] = np.sqrt(distribution.aleatoric_variance)
-    if distribution.epistemic_variance is not None:
-        table["epistemic_sigma_HV"] = np.sqrt(distribution.epistemic_variance)
+    table[f"predicted_{primary}"] = distribution.mean
+    table[f"{distribution.uncertainty_kind}_sigma_{primary}"] = distribution.standard_deviation
     if distribution.lower_quantile is not None:
-        table["raw_lower_quantile_HV"] = distribution.lower_quantile
-        table["raw_upper_quantile_HV"] = distribution.upper_quantile
+        table[f"raw_lower_quantile_{primary}"] = distribution.lower_quantile
+        table[f"raw_upper_quantile_{primary}"] = distribution.upper_quantile
     calibration_path = args.model / "uncertainty_calibration.json"
     if calibration_path.is_file():
         saved_calibration = load_uncertainty_calibration(args.model)
         lower, upper = saved_calibration.interval(distribution)
-        table["lower_bound_HV"] = lower
-        table["upper_bound_HV"] = upper
+        table[f"lower_bound_{primary}"] = lower
+        table[f"upper_bound_{primary}"] = upper
     multitask_calibration_path = args.model / "multitask_calibration.json"
     saved_multitask = (
         load_multitask_calibration(args.model) if multitask_calibration_path.is_file() else None
@@ -125,7 +214,9 @@ def _predict_command(args: argparse.Namespace) -> int:
         config.uncertainty.evaluation_passes,
         config.training.seeds[0],
     )
-    for task in ("P_glass", "Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho"):
+    for task in SUPERVISED_TASKS:
+        if task in {"hardness", primary}:
+            continue
         if task not in artifacts.active_tasks:
             table[task] = np.nan
             continue
@@ -166,15 +257,17 @@ def _inverse_design_command(args: argparse.Namespace) -> int:
     config = _config(args.config) if args.config else _saved_config(args.model)
     frame = load_dataset(args.data, config.data)
     data = prepare_data(frame, config.data)
-    _require_hardness_partitions(data)
+    primary = config.data.primary_task
+    _require_primary_partitions(data, primary)
     models = load_ensemble_models(args.model)
     calibration, _ = calibrate_uncertainty(
-        models, data.calibration, data.hardness_mean, data.hardness_scale, config.uncertainty,
+        models, data.calibration, primary, data.task_means[primary], data.task_scales[primary],
+        config.uncertainty,
         config.training.seeds[0],
     )
     if calibration.status != "available":
         raise ValueError(
-            f"Inverse design requires usable hardness calibration; status={calibration.status}, "
+            f"Inverse design requires usable {primary} calibration; status={calibration.status}, "
             f"n={calibration.sample_count}."
         )
     multitask_calibration = calibrate_multitask(
@@ -190,6 +283,8 @@ def _inverse_design_command(args: argparse.Namespace) -> int:
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     candidates.table.to_csv(args.output, index=False)
+    design_metrics_path = args.output.with_name(f"{args.output.stem}_metrics.json")
+    design_metrics: dict[str, object] = {"sampled_pool": candidates.quality_metrics}
     refinement_mask = candidates.table["feasible"].to_numpy(dtype=bool)
     refinement_initial = candidates.latent_vectors[refinement_mask]
     if args.refined_output is not None and not refinement_initial.size:
@@ -202,15 +297,17 @@ def _inverse_design_command(args: argparse.Namespace) -> int:
             refinement_initial,
             config.design.gradient_steps,
             config.design.gradient_learning_rate,
-            lcb_multiplier=calibration.normalized_residual_quantile,
             seed=config.design.seed,
             design=config.design,
             multitask_calibration=multitask_calibration,
-            hardness_alpha=config.uncertainty.alpha,
-            hardness_calibration=calibration,
+            primary_task=primary,
+            primary_alpha=config.uncertainty.alpha,
+            primary_calibration=calibration,
             expand_cqr_with_epistemic=config.uncertainty.expand_cqr_with_epistemic,
         )
-        refined_composition = space.decoder.predict(refined_latent, verbose=0)
+        refined_composition = limit_compositions_to_token_budget(
+            space.decoder.predict(refined_latent, verbose=0), data.max_tokens
+        )
         refined, _ = evaluate_compositions(
             models, refined_composition, data, calibration, config.design, config.uncertainty,
             multitask_calibration,
@@ -221,22 +318,71 @@ def _inverse_design_command(args: argparse.Namespace) -> int:
             ["pareto_optimal", "multiobjective_score", "latent_log_density"],
             ascending=[False, False, False],
         )
+        refined_active = np.count_nonzero(refined_composition > 1.0e-8, axis=1)
+        refined_max_elements = (
+            config.model.decoder_max_elements
+            if config.model.decoder_type == "sparse_simplex"
+            else data.max_tokens
+        )
+        refined_valid = (
+            (refined_composition >= -1.0e-8).all(axis=1)
+            & np.isclose(refined_composition.sum(axis=1), 1.0, atol=1.0e-5)
+            & (refined_active >= config.model.decoder_min_elements)
+            & (refined_active <= refined_max_elements)
+        )
+        refined_unique = np.unique(np.round(refined_composition, 5), axis=0).shape[0]
+        design_metrics["refined"] = design_quality_metrics(
+            refined,
+            refined_composition,
+            data,
+            config.design,
+            {
+                "proposal_count": int(len(refined_composition)),
+                "valid_count": int(refined_valid.sum()),
+                "validity_rate": float(refined_valid.mean()),
+                "unique_count": int(refined_unique),
+                "uniqueness_rate": float(refined_unique / max(len(refined_composition), 1)),
+            },
+        )
         args.refined_output.parent.mkdir(parents=True, exist_ok=True)
         refined.to_csv(args.refined_output, index=False)
-    print(json.dumps({"candidates": len(candidates.table), "output": str(args.output)}, indent=2))
+    design_metrics_path.write_text(json.dumps(design_metrics, indent=2), encoding="utf-8")
+    print(json.dumps({
+        "candidates": len(candidates.table),
+        "output": str(args.output),
+        "metrics": str(design_metrics_path),
+        **design_metrics,
+    }, indent=2))
     return 0
 
 
-def _require_hardness_partitions(data) -> None:
+def _require_primary_partitions(data, task: str) -> None:
     counts = {
-        name: int((partition.task_masks["hardness"] * (
+        name: int((partition.task_masks[task] * (
             partition.protocol_target if name == "test" else 1.0
         )).sum())
         for name, partition in (("train", data.train), ("calibration", data.calibration), ("test", data.test))
     }
     insufficient = {name: count for name, count in counts.items() if count < 2}
     if insufficient:
-        raise ValueError(f"Hardness/UQ pipeline requires at least two HV labels in each partition: {insufficient}")
+        raise ValueError(
+            f"Primary-task UQ requires at least two {task} labels in each partition: {insufficient}"
+        )
+
+
+def _fixed_evaluation_edges(data, task: str, bins: int) -> tuple[float, ...]:
+    """Build a model-independent evaluation grid from physical training labels."""
+    if bins <= 1 or task not in data.task_means:
+        return ()
+    observed = data.train.task_masks[task].astype(bool)
+    values = (
+        data.train.task_targets[task][observed] * data.task_scales[task]
+        + data.task_means[task]
+    )
+    if values.size < 2:
+        return ()
+    raw_edges = np.quantile(values, np.linspace(0.0, 1.0, bins + 1)[1:-1])
+    return tuple(float(value) for value in np.unique(raw_edges))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -248,8 +394,16 @@ def main(argv: list[str] | None = None) -> int:
     config = _config(args.config)
     frame = load_dataset(args.data, config.data)
     data = prepare_data(frame, config.data)
+    evaluation_edges = {
+        task: _fixed_evaluation_edges(data, task, config.uncertainty.evaluation_bins)
+        for task in (config.data.primary_task, "UTS", "elongation")
+    }
+    source_grouping, largest_group_id = _source_group_diagnostics(
+        frame, data, config.data
+    )
     sizes = {
         "split_protocol": data.split_protocol,
+        "source_grouping": source_grouping,
         "conformal_guarantee": (
             "finite_sample_marginal" if data.split_protocol == "composition_source"
             else "empirical_ood_only_nonexchangeable"
@@ -262,9 +416,13 @@ def main(argv: list[str] | None = None) -> int:
         "max_tokens": data.max_tokens,
         "descriptor_dim": data.descriptor_dim,
         "edge_dim": data.edge_dim,
+        "physical_edge_bias_enabled": config.model.use_physical_edge_bias,
+        "alloy_descriptor_auxiliary_targets": data.alloy_descriptor_columns,
+        "alloy_descriptor_auxiliary_dim": len(data.alloy_descriptor_columns),
         "global_numeric_dim": data.global_state_schema.numeric_dim,
         "global_categorical_cardinalities": data.global_state_schema.categorical_cardinalities,
         "active_tasks": data.active_tasks,
+        "source_grouping": source_grouping,
         "observed_labels": {
             name: {
                 partition_name: int((
@@ -284,8 +442,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "inspect-data":
         print(json.dumps(sizes, indent=2))
         return 0
-
-    _require_hardness_partitions(data)
+    if config.data.primary_task not in data.active_tasks:
+        raise ValueError(
+            f"Configured primary task '{config.data.primary_task}' has fewer than "
+            f"{config.data.minimum_task_labels} training labels."
+        )
 
     if args.seed is not None:
         seeds = tuple(range(args.seed, args.seed + len(config.training.seeds)))
@@ -293,57 +454,108 @@ def main(argv: list[str] | None = None) -> int:
     seed = config.training.seeds[0]
     result = train_ensemble(data, config)
     output = save_ensemble_artifacts(result, data, config, args.output)
+    primary = config.data.primary_task
+    _require_primary_partitions(data, primary)
     calibration, _ = calibrate_uncertainty(
-        result.models, data.calibration, data.hardness_mean, data.hardness_scale, config.uncertainty, seed
+        result.models, data.calibration, primary, data.task_means[primary],
+        data.task_scales[primary], config.uncertainty, seed
     )
     multitask_calibration = calibrate_multitask(result.models, data, config.uncertainty, seed)
+    calibration_without_largest = None
+    multitask_calibration_without_largest = None
+    calibration_keep = data.calibration.group != largest_group_id
+    if calibration_keep.sum() < len(calibration_keep):
+        if int((data.calibration.task_masks[primary].astype(bool) & calibration_keep).sum()) >= 2:
+            calibration_without_largest, _ = calibrate_uncertainty(
+                result.models,
+                data.calibration,
+                primary,
+                data.task_means[primary],
+                data.task_scales[primary],
+                config.uncertainty,
+                seed,
+                calibration_mask=calibration_keep,
+            )
+        multitask_calibration_without_largest = calibrate_multitask(
+            result.models,
+            data,
+            config.uncertainty,
+            seed,
+            calibration_mask=calibration_keep,
+        )
     distribution = predict_partition(
-        result.models, data.test, data.hardness_mean, data.hardness_scale, config.uncertainty, seed
+        result.models, data.test, primary, data.task_means[primary],
+        data.task_scales[primary], config.uncertainty, seed
     )
-    observed = data.test.task_masks["hardness"].astype(bool) & data.test.protocol_target.astype(bool)
+    observed = data.test.task_masks[primary].astype(bool) & data.test.protocol_target.astype(bool)
     if observed.sum() < 2:
-        raise ValueError("Test evaluation requires at least two observed hardness labels.")
-    observed_distribution = PredictiveDistribution(
-        samples=distribution.samples[:, observed],
-        mean=distribution.mean[observed],
-        standard_deviation=distribution.standard_deviation[observed],
-        aleatoric_variance=(
-            None if distribution.aleatoric_variance is None else distribution.aleatoric_variance[observed]
-        ),
-        epistemic_variance=(
-            None if distribution.epistemic_variance is None else distribution.epistemic_variance[observed]
-        ),
-        lower_quantile=(
-            None if distribution.lower_quantile is None else distribution.lower_quantile[observed]
-        ),
-        upper_quantile=(
-            None if distribution.upper_quantile is None else distribution.upper_quantile[observed]
-        ),
-        uncertainty_kind=distribution.uncertainty_kind,
+        raise ValueError(f"Test evaluation requires at least two observed {primary} labels.")
+    observed_distribution = _subset_distribution(distribution, observed)
+    observed_primary = (
+        data.test.task_targets[primary][observed] * data.task_scales[primary]
+        + data.task_means[primary]
     )
-    report = evaluate_distribution(data.test.hardness[observed], observed_distribution, calibration)
-    report.save(output / "test_metrics.json")
+    report = evaluate_distribution(
+        observed_primary, observed_distribution, calibration, evaluation_edges[primary]
+    )
+    report.save(output / f"test_{primary}_metrics.json")
+    primary_sensitivity = None
+    without_largest = observed & (data.test.group != largest_group_id)
+    if without_largest.sum() >= 2 and without_largest.sum() < observed.sum():
+        sensitivity_distribution = _subset_distribution(distribution, without_largest)
+        sensitivity_observed = (
+            data.test.task_targets[primary][without_largest] * data.task_scales[primary]
+            + data.task_means[primary]
+        )
+        primary_sensitivity = evaluate_distribution(
+            sensitivity_observed,
+            sensitivity_distribution,
+            calibration,
+            evaluation_edges[primary],
+        )
+        primary_sensitivity.save(
+            output / f"test_{primary}_excluding_largest_source_group_metrics.json"
+        )
+    if (
+        calibration_without_largest is not None
+        and calibration_without_largest.status == "available"
+    ):
+        evaluate_distribution(
+            observed_primary,
+            observed_distribution,
+            calibration_without_largest,
+            evaluation_edges[primary],
+        ).save(output / f"test_{primary}_calibrated_without_largest_group_metrics.json")
     (output / "evaluation_context.json").write_text(json.dumps({
         "split_protocol": data.split_protocol,
         "conformal_guarantee": (
             "finite_sample_marginal" if data.split_protocol == "composition_source"
             else "empirical_ood_only_nonexchangeable"
         ),
-        "hardness_calibration_status": calibration.status,
-        "hardness_calibration_n": calibration.sample_count,
-        "hardness_point_estimator": (
+        "primary_task": primary,
+        "evaluation_bin_source": "training_labels_in_physical_units",
+        "evaluation_bins_requested": config.uncertainty.evaluation_bins,
+        "evaluation_bin_edges": evaluation_edges,
+        "largest_group_sensitivity_reported": primary_sensitivity is not None,
+        "largest_group_calibration_sensitivity_reported": (
+            calibration_without_largest is not None
+            and calibration_without_largest.status == "available"
+        ),
+        "primary_calibration_status": calibration.status,
+        "primary_calibration_n": calibration.sample_count,
+        "primary_point_estimator": (
             "tail_aware_gate_between_q50_and_upper_quantile"
-            if config.model.hardness_uncertainty_mode == "cqr"
+            if config.model.primary_uncertainty_mode == "cqr"
             else "conditional_mean"
         ),
-        "hardness_point_upper_quantile": (
-            config.model.hardness_point_upper_quantile
-            if config.model.hardness_uncertainty_mode == "cqr"
+        "primary_point_upper_quantile": (
+            config.model.primary_point_upper_quantile
+            if config.model.primary_uncertainty_mode == "cqr"
             else None
         ),
-        "hardness_primary_point_metric": (
+        "primary_point_metric": (
             "rmse_with_upper_tail_mae_diagnostics"
-            if config.model.hardness_uncertainty_mode == "cqr"
+            if config.model.primary_uncertainty_mode == "cqr"
             else "rmse"
         ),
         "uncertainty_kind": distribution.uncertainty_kind,
@@ -359,20 +571,22 @@ def main(argv: list[str] | None = None) -> int:
             np.prod(variable.shape) for variable in result.models[0].trainable_weights
         )),
         "composition_encoder": config.model.composition_encoder,
+        "physical_edge_bias_enabled": config.model.use_physical_edge_bias,
+        "alloy_descriptor_auxiliary_targets": data.alloy_descriptor_columns,
         "latent_type": "vib" if config.model.use_vib else "deterministic",
         "latent_factorization": "factorized" if config.model.factorized_latent else "single",
         "decoder_type": config.model.decoder_type,
         "cqr_ensemble_aggregation": (
             "vincentized_quantiles_plus_epistemic_expansion"
-            if config.model.hardness_uncertainty_mode == "cqr"
+            if config.model.primary_uncertainty_mode == "cqr"
             and config.uncertainty.expand_cqr_with_epistemic
             else "not_applicable_or_plain_vincentization"
         ),
     }, indent=2), encoding="utf-8")
     prediction_table(
-        data.test.hardness[observed], observed_distribution, calibration, data.test.row_index[observed]
+        observed_primary, observed_distribution, calibration, data.test.row_index[observed], task=primary
     ).to_csv(
-        output / "test_predictions.csv", index=False
+        output / f"test_{primary}_predictions.csv", index=False
     )
     member_predictions = predict_output_samples(
         result.models,
@@ -380,11 +594,94 @@ def main(argv: list[str] | None = None) -> int:
         config.uncertainty.evaluation_passes,
         seed + 100_000,
     )
+    auxiliary_uncertainty_metrics: dict[str, dict] = {}
+    for task in ("UTS", "elongation"):
+        task_calibration = multitask_calibration.continuous.get(task)
+        task_observed = (
+            data.test.task_masks[task].astype(bool)
+            & data.test.protocol_target.astype(bool)
+        )
+        if (
+            task not in data.active_tasks
+            or task_calibration is None
+            or task_calibration.status != "available"
+            or task_observed.sum() < 2
+        ):
+            auxiliary_uncertainty_metrics[task] = {
+                "status": "unavailable",
+                "calibration_status": None if task_calibration is None else task_calibration.status,
+                "test_count": int(task_observed.sum()),
+            }
+            continue
+        full_task_distribution = continuous_distribution_from_outputs(
+            member_predictions,
+            task,
+            data.task_means[task],
+            data.task_scales[task],
+            config.uncertainty.sigma_epsilon,
+        )
+        task_distribution = _subset_distribution(full_task_distribution, task_observed)
+        task_actual = (
+            data.test.task_targets[task][task_observed] * data.task_scales[task]
+            + data.task_means[task]
+        )
+        task_report = evaluate_continuous_distribution(
+            task_actual, task_distribution, task_calibration, evaluation_edges[task]
+        )
+        auxiliary_uncertainty_metrics[task] = {
+            "status": "available",
+            "calibration_n": task_calibration.sample_count,
+            **task_report.to_dict(),
+        }
+        if multitask_calibration_without_largest is not None:
+            reduced_calibration = multitask_calibration_without_largest.continuous.get(task)
+            if reduced_calibration is not None and reduced_calibration.status == "available":
+                auxiliary_uncertainty_metrics[task][
+                    "calibrated_without_largest_group"
+                ] = evaluate_continuous_distribution(
+                    task_actual,
+                    task_distribution,
+                    reduced_calibration,
+                    evaluation_edges[task],
+                ).to_dict()
+        lower, upper = task_calibration.interval(
+            task_distribution.mean, task_distribution.standard_deviation
+        )
+        pd.DataFrame({
+            "source_row": data.test.row_index[task_observed],
+            f"observed_{task}": task_actual,
+            f"predicted_{task}": task_distribution.mean,
+            f"total_sigma_{task}": task_distribution.standard_deviation,
+            f"interval_lower_{task}": lower,
+            f"interval_upper_{task}": upper,
+        }).to_csv(output / f"test_{task}_uncertainty_predictions.csv", index=False)
+        task_without_largest = task_observed & (data.test.group != largest_group_id)
+        if task_without_largest.sum() >= 2 and task_without_largest.sum() < task_observed.sum():
+            reduced_distribution = _subset_distribution(
+                full_task_distribution, task_without_largest
+            )
+            reduced_actual = (
+                data.test.task_targets[task][task_without_largest] * data.task_scales[task]
+                + data.task_means[task]
+            )
+            reduced_report = evaluate_continuous_distribution(
+                reduced_actual,
+                reduced_distribution,
+                task_calibration,
+                evaluation_edges[task],
+            )
+            auxiliary_uncertainty_metrics[task][
+                "excluding_largest_source_group"
+            ] = reduced_report.to_dict()
+    (output / "test_auxiliary_uncertainty_metrics.json").write_text(
+        json.dumps(auxiliary_uncertainty_metrics, indent=2), encoding="utf-8"
+    )
     multitask_predictions = {
         task: np.mean(
             [np.asarray(prediction[task], dtype=np.float32) for prediction in member_predictions], axis=0
         )
-        for task in ("P_glass", "Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho")
+        for task in SUPERVISED_TASKS
+        if task != "hardness"
     }
     for task in multitask_predictions:
         if task not in data.active_tasks:
@@ -425,7 +722,12 @@ def main(argv: list[str] | None = None) -> int:
     (output / "multitask_calibration.json").write_text(
         json.dumps(multitask_calibration.to_dict(), indent=2), encoding="utf-8"
     )
-    print(json.dumps({**sizes, **report.to_dict(), "multitask": multitask_metrics}, indent=2))
+    print(json.dumps({
+        **sizes,
+        **report.to_dict(),
+        "multitask": multitask_metrics,
+        "auxiliary_uncertainty": auxiliary_uncertainty_metrics,
+    }, indent=2))
     return 0
 
 

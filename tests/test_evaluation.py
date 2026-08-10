@@ -17,7 +17,10 @@ def test_evaluation_reports_tail_and_coverage():
 
 
 def test_multitask_evaluation_uses_each_task_mask_and_physical_scale():
-    tasks = ("P_glass", "Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho")
+    tasks = (
+        "P_glass", "Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho",
+        "YS", "UTS", "elongation",
+    )
     targets = {task: np.array([0.0, 1.0, 0.0], dtype=np.float32) for task in tasks}
     masks = {task: np.array([1.0, 1.0, 0.0], dtype=np.float32) for task in tasks}
     predictions = {task: values[:, None].copy() for task, values in targets.items()}

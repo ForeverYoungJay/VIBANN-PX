@@ -8,8 +8,16 @@ from typing import Any
 import json
 
 
+CONTINUOUS_TASKS: tuple[str, ...] = (
+    "hardness", "Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho",
+    "YS", "UTS", "elongation",
+)
+SUPERVISED_TASKS: tuple[str, ...] = ("hardness", "P_glass", *CONTINUOUS_TASKS[1:])
+
+
 @dataclass(frozen=True)
 class DataConfig:
+    primary_task: str = "YS"
     load_column: str = "Load"
     target_column: str = "HV"
     glass_probability_column: str = "P_glass"
@@ -20,6 +28,10 @@ class DataConfig:
     critical_diameter_column: str = "Dc"
     elastic_modulus_column: str = "E"
     density_column: str = "rho"
+    yield_strength_column: str = "YS"
+    ultimate_tensile_strength_column: str = "UTS"
+    elongation_column: str = "elongation_pct"
+    alloy_descriptor_columns: tuple[str, ...] = ()
     element_columns: tuple[str, ...] | None = None
     metadata_columns: tuple[str, ...] = (
         "sample_id", "composition_id", "source_id", "doi", "reference", "year", "units", "notes"
@@ -37,13 +49,14 @@ class DataConfig:
     column_units: dict[str, str] = field(default_factory=dict)
     minimum_task_labels: int = 2
     delta_tx_consistency_tolerance: float = 5.0
-    process_numeric_columns: tuple[str, ...] = ("D_cast", "R_cool", "T_anneal", "t_anneal")
-    process_categorical_columns: tuple[str, ...] = ("synthesis_method", "sample_type")
+    process_numeric_columns: tuple[str, ...] = ("rolling_pct", "T_anneal", "t_anneal")
+    process_categorical_columns: tuple[str, ...] = ("process_route",)
     test_fraction: float = 0.20
     calibration_fraction: float = 0.20
     validation_fraction: float = 0.20
     split_candidates: int = 128
     composition_round_decimals: int = 5
+    simplex_tolerance: float = 0.02
     max_tokens: int | None = None
     descriptor_path: str | None = None
     descriptor_element_column: str = "element"
@@ -53,18 +66,38 @@ class DataConfig:
     mixing_enthalpy_value_column: str = "mixing_enthalpy"
     require_complete_mixing_enthalpy: bool = True
     descriptor_columns: tuple[str, ...] = (
+        "atomic_number",
+        "pettifor_number",
         "atomic_radius",
         "metallic_radius",
+        "covalent_radius",
         "electronegativity",
         "valence_electrons",
         "vec",
+        "s_valence_electrons",
+        "p_valence_electrons",
+        "d_valence_electrons",
+        "f_valence_electrons",
         "melting_point",
+        "heat_of_fusion",
         "cohesive_energy",
         "elastic_modulus",
+        "shear_modulus",
+        "bulk_modulus",
+        "atomic_weight",
+        "atomic_volume",
         "density",
         "electron_affinity",
+        "mendeleev_number",
+        "dipole_polarizability",
+        "first_ionization_energy",
+        "magnetic_moment",
         "period",
         "group",
+        "crystal_fcc",
+        "crystal_bcc",
+        "crystal_hcp",
+        "crystal_other",
     )
     family_frequency_weighting: bool = True
     family_weight_overrides: dict[str, float] = field(default_factory=dict)
@@ -107,9 +140,12 @@ class ModelConfig:
     hardness_uncertainty_mode: str = "cqr"
     hardness_quantiles: tuple[float, ...] = (0.05, 0.10, 0.50, 0.90, 0.95)
     hardness_point_upper_quantile: float = 0.95
-    continuous_aleatoric_tasks: tuple[str, ...] = ("Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho")
+    primary_uncertainty_mode: str = "cqr"
+    primary_quantiles: tuple[float, ...] = (0.05, 0.10, 0.50, 0.90, 0.95)
+    primary_point_upper_quantile: float = 0.95
+    continuous_aleatoric_tasks: tuple[str, ...] = ("UTS", "elongation")
     disentangle_weight: float = 0.0
-    use_physical_edge_bias: bool = True
+    use_physical_edge_bias: bool = False
     use_process_context: bool = True
 
 
@@ -121,25 +157,20 @@ class TrainingConfig:
     early_stopping_patience: int = 100
     seeds: tuple[int, ...] = tuple(range(1, 6))
     verbose: int = 1
-    use_tail_aware_hardness_loss: bool = True
-    hardness_tail_quantile: float = 0.80
-    hardness_tail_alpha: float = 1.0
-    hardness_tail_loss_weight: float = 1.0
+    use_tail_aware_primary_loss: bool = True
+    primary_tail_quantile: float = 0.80
+    primary_tail_alpha: float = 1.0
+    primary_tail_loss_weight: float = 1.0
     quantile_loss_weight: float = 1.0
-    gfa_consistency_weight: float = 0.001
+    alloy_descriptor_loss_weight: float = 0.25
+    gfa_consistency_weight: float = 0.0
     gfa_target_correlation: float = 0.10
     gfa_min_joint_labels: int = 8
     task_loss_weights: dict[str, float] = field(
         default_factory=lambda: {
-            "hardness": 1.0,
-            "P_glass": 0.5,
-            "Tg": 0.25,
-            "Tx": 0.25,
-            "Tl": 0.25,
-            "Delta_Tx": 0.25,
-            "Dc": 0.5,
-            "E": 0.25,
-            "rho": 0.25,
+            "YS": 1.0,
+            "UTS": 0.5,
+            "elongation": 0.5,
             "composition": 0.5,
         }
     )
@@ -159,6 +190,7 @@ class UncertaintyConfig:
     probability_calibration: str = "isotonic"
     probability_lower_bound_bins: int = 5
     mondrian_bins: int = 2
+    evaluation_bins: int = 2
     minimum_mondrian_bin_labels: int = 20
     expand_cqr_with_epistemic: bool = True
 
@@ -180,10 +212,10 @@ class DesignConfig:
     gradient_learning_rate: float = 1.0e-4
     seed: int = 1
     objective_weights: dict[str, float] = field(
-        default_factory=lambda: {"hardness": 1.0, "P_glass": 1.0, "Delta_Tx": 0.5, "Dc": 1.0}
+        default_factory=lambda: {"YS": 1.0, "UTS": 0.5, "elongation": 0.5}
     )
     objective_directions: dict[str, str] = field(
-        default_factory=lambda: {"hardness": "maximize", "P_glass": "maximize", "Delta_Tx": "maximize", "Dc": "maximize"}
+        default_factory=lambda: {"YS": "maximize", "UTS": "maximize", "elongation": "maximize"}
     )
     minimum_constraints: dict[str, float] = field(default_factory=dict)
     require_calibrated_objectives: bool = True
@@ -211,8 +243,18 @@ class ExperimentConfig:
                 errors.append(f"data.{name} must be in (0, 1)")
         if self.data.max_tokens is not None and self.data.max_tokens < 1:
             errors.append("data.max_tokens must be positive")
+        if (
+            self.data.max_tokens is not None
+            and self.data.element_columns is not None
+            and self.data.max_tokens > len(self.data.element_columns)
+        ):
+            errors.append("data.max_tokens cannot exceed the element vocabulary size")
         if self.data.minimum_task_labels < 1 or self.data.delta_tx_consistency_tolerance < 0.0:
             errors.append("task label minimum must be positive and Delta_Tx tolerance non-negative")
+        if not 0.0 <= self.data.simplex_tolerance < 1.0:
+            errors.append("data.simplex_tolerance must be in [0, 1)")
+        if self.data.primary_task != "YS":
+            errors.append("data.primary_task must be YS for the current HEA strength model")
         split_protocols = {
             "composition_source", "leave_family_out", "leave_base_element_out",
             "leave_process_out", "temporal",
@@ -246,36 +288,46 @@ class ExperimentConfig:
             errors.append("model.decoder_gumbel_temperature must be positive")
         if not 0.0 < self.model.hardness_exponent_min < self.model.hardness_exponent_max:
             errors.append("hardness exponents must satisfy 0 < min < max")
-        if self.model.hardness_uncertainty_mode not in {"gaussian_nll", "cqr"}:
-            errors.append("model.hardness_uncertainty_mode must be gaussian_nll or cqr")
-        quantiles = self.model.hardness_quantiles
+        if self.model.primary_uncertainty_mode not in {"gaussian_nll", "cqr"}:
+            errors.append("model.primary_uncertainty_mode must be gaussian_nll or cqr")
+        quantiles = self.model.primary_quantiles
         if tuple(sorted(set(quantiles))) != quantiles or 0.50 not in quantiles:
-            errors.append("model.hardness_quantiles must be unique, sorted, and contain 0.50")
+            errors.append("model.primary_quantiles must be unique, sorted, and contain 0.50")
         if any(not 0.0 < value < 1.0 for value in quantiles):
-            errors.append("all hardness quantiles must be in (0, 1)")
-        point_upper = self.model.hardness_point_upper_quantile
+            errors.append("all primary quantiles must be in (0, 1)")
+        point_upper = self.model.primary_point_upper_quantile
         if self.model.disentangle_weight < 0.0:
             errors.append("model.disentangle_weight must be non-negative")
-        allowed_aleatoric = {"Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho"}
+        if self.model.use_physical_edge_bias and (
+            self.data.descriptor_path is None or self.data.mixing_enthalpy_path is None
+        ):
+            errors.append(
+                "physical edge bias requires both data.descriptor_path and "
+                "data.mixing_enthalpy_path; disable it when curated pair data are unavailable"
+            )
+        allowed_aleatoric = set(CONTINUOUS_TASKS).difference({"hardness"})
         if not set(self.model.continuous_aleatoric_tasks).issubset(allowed_aleatoric):
             errors.append("model.continuous_aleatoric_tasks contains an unsupported task")
-        expected_tasks = {
-            "hardness", "P_glass", "Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho", "composition"
-        }
+        expected_tasks = {"YS", "UTS", "elongation", "composition"}
         if set(self.training.task_loss_weights) != expected_tasks:
-            errors.append("training.task_loss_weights must contain exactly all model tasks")
+            errors.append(
+                "training.task_loss_weights must contain exactly the HEA tasks: "
+                "YS, UTS, elongation, and composition"
+            )
         if any((not isinstance(value, (int, float))) or value < 0 for value in self.training.task_loss_weights.values()):
             errors.append("all task loss weights must be non-negative numbers")
         if self.training.epochs < 1 or self.training.batch_size < 1 or self.training.learning_rate <= 0.0:
             errors.append("training epochs, batch size, and learning rate must be positive")
-        if not isinstance(self.training.use_tail_aware_hardness_loss, bool):
-            errors.append("training.use_tail_aware_hardness_loss must be boolean")
+        if not isinstance(self.training.use_tail_aware_primary_loss, bool):
+            errors.append("training.use_tail_aware_primary_loss must be boolean")
         if self.training.gfa_consistency_weight < 0.0:
             errors.append("training.gfa_consistency_weight must be non-negative")
-        if not 0.0 < self.training.hardness_tail_quantile < 1.0:
-            errors.append("training.hardness_tail_quantile must be in (0, 1)")
-        if self.training.hardness_tail_alpha < 0.0 or self.training.hardness_tail_loss_weight < 0.0:
-            errors.append("hardness tail alpha and loss weight must be non-negative")
+        if not 0.0 < self.training.primary_tail_quantile < 1.0:
+            errors.append("training.primary_tail_quantile must be in (0, 1)")
+        if self.training.primary_tail_alpha < 0.0 or self.training.primary_tail_loss_weight < 0.0:
+            errors.append("primary tail alpha and loss weight must be non-negative")
+        if self.training.alloy_descriptor_loss_weight < 0.0:
+            errors.append("training.alloy_descriptor_loss_weight must be non-negative")
         if not -1.0 <= self.training.gfa_target_correlation <= 1.0:
             errors.append("training.gfa_target_correlation must be in [-1, 1]")
         if self.training.gfa_min_joint_labels < 2:
@@ -290,19 +342,19 @@ class ExperimentConfig:
             errors.append("mc_dropout requires exactly one training seed")
         if not 0.0 < self.uncertainty.alpha < 1.0:
             errors.append("uncertainty.alpha must be in (0, 1)")
-        if self.model.hardness_uncertainty_mode == "cqr":
+        if self.model.primary_uncertainty_mode == "cqr":
             required = (self.uncertainty.alpha / 2.0, 1.0 - self.uncertainty.alpha / 2.0)
             if point_upper <= 0.50 or not any(
                 abs(point_upper - value) < 1.0e-8 for value in quantiles
             ):
                 errors.append(
-                    "model.hardness_point_upper_quantile must be a configured quantile above 0.50"
+                    "model.primary_point_upper_quantile must be a configured quantile above 0.50"
                 )
             if any(not any(abs(value - candidate) < 1.0e-8 for candidate in quantiles) for value in required):
-                errors.append("CQR hardness quantiles must contain alpha/2 and 1-alpha/2")
+                errors.append("CQR primary quantiles must contain alpha/2 and 1-alpha/2")
             if point_upper > required[1] + 1.0e-8:
                 errors.append(
-                    "model.hardness_point_upper_quantile cannot exceed the reported CQR upper quantile"
+                    "model.primary_point_upper_quantile cannot exceed the reported CQR upper quantile"
                 )
         if self.uncertainty.probability_calibration not in {"isotonic", "platt"}:
             errors.append("uncertainty.probability_calibration must be isotonic or platt")
@@ -310,6 +362,8 @@ class ExperimentConfig:
             errors.append("uncertainty.minimum_calibration_labels must be at least 2")
         if self.uncertainty.mondrian_bins < 1:
             errors.append("uncertainty.mondrian_bins must be positive")
+        if self.uncertainty.evaluation_bins < 1:
+            errors.append("uncertainty.evaluation_bins must be positive")
         if self.uncertainty.probability_lower_bound_bins < 2:
             errors.append("uncertainty.probability_lower_bound_bins must be at least 2")
         if self.design.design_load <= 0.0:
@@ -322,11 +376,11 @@ class ExperimentConfig:
             errors.append("design.constraint_penalty_weight must be non-negative")
         if set(self.design.objective_weights) != set(self.design.objective_directions):
             errors.append("design objective weights and directions must have identical keys")
-        allowed_objectives = {"hardness", "P_glass", "Delta_Tx", "Dc"}
+        allowed_objectives = {"YS", "UTS", "elongation"}
         if not set(self.design.objective_weights).issubset(allowed_objectives):
-            errors.append("design objectives must be hardness, P_glass, Delta_Tx, or Dc")
+            errors.append("design objectives must be YS, UTS, or elongation")
         if not set(self.design.minimum_constraints).issubset(allowed_objectives):
-            errors.append("design minimum constraints must target hardness, P_glass, Delta_Tx, or Dc")
+            errors.append("design minimum constraints must target YS, UTS, or elongation")
         if any(value < 0.0 for value in self.design.objective_weights.values()):
             errors.append("design objective weights must be non-negative")
         if not any(value > 0.0 for value in self.design.objective_weights.values()):
@@ -336,7 +390,7 @@ class ExperimentConfig:
         design_tasks = {
             task for task, weight in self.design.objective_weights.items() if weight > 0.0
         }.union(self.design.minimum_constraints)
-        missing_aleatoric = design_tasks.intersection({"Delta_Tx", "Dc"}).difference(
+        missing_aleatoric = design_tasks.difference({self.data.primary_task}).difference(
             self.model.continuous_aleatoric_tasks
         )
         if missing_aleatoric:
@@ -370,6 +424,8 @@ class ExperimentConfig:
             data["element_columns"] = tuple(data["element_columns"])
         if "metadata_columns" in data:
             data["metadata_columns"] = tuple(data["metadata_columns"])
+        if "alloy_descriptor_columns" in data:
+            data["alloy_descriptor_columns"] = tuple(data["alloy_descriptor_columns"])
         if "holdout_family" in data:
             data["holdout_family"] = tuple(data["holdout_family"])
         training = dict(raw.get("training", {}))
@@ -379,7 +435,7 @@ class ExperimentConfig:
         if "gmm_components" in design:
             design["gmm_components"] = tuple(design["gmm_components"])
         model = dict(raw.get("model", {}))
-        for key in ("hardness_quantiles", "continuous_aleatoric_tasks"):
+        for key in ("hardness_quantiles", "primary_quantiles", "continuous_aleatoric_tasks"):
             if key in model:
                 model[key] = tuple(model[key])
         return cls(

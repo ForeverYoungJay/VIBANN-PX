@@ -10,8 +10,6 @@ from statistics import NormalDist
 import numpy as np
 import tensorflow as tf
 from tensorflow import keras
-from sklearn.isotonic import IsotonicRegression
-from sklearn.linear_model import LogisticRegression
 
 from .config import CONTINUOUS_TASKS, UncertaintyConfig
 from .data import ArrayPartition, PreparedData, partition_model_inputs
@@ -201,79 +199,12 @@ class ContinuousTaskCalibration:
 
 
 @dataclass(frozen=True)
-class ProbabilityCalibration:
-    method: str
-    sample_count: int
-    positive_count: int
-    negative_count: int
-    status: str
-    x_thresholds: tuple[float, ...] = ()
-    y_thresholds: tuple[float, ...] = ()
-    coefficient: float = 1.0
-    intercept: float = 0.0
-    lower_bin_edges: tuple[float, ...] = ()
-    lower_bin_bounds: tuple[float, ...] = ()
-    lower_bin_counts: tuple[int, ...] = ()
-    ece: float = float("nan")
-    brier: float = float("nan")
-
-    def transform(self, probability: np.ndarray) -> np.ndarray:
-        p = np.clip(np.asarray(probability, dtype=np.float64), 1.0e-7, 1.0 - 1.0e-7)
-        if self.status != "available":
-            return np.full_like(p, np.nan, dtype=np.float32)
-        if self.method == "isotonic" and self.x_thresholds:
-            return np.interp(p, self.x_thresholds, self.y_thresholds).astype(np.float32)
-        logit = np.log(p / (1.0 - p))
-        return (1.0 / (1.0 + np.exp(-(self.coefficient * logit + self.intercept)))).astype(np.float32)
-
-    def lower_bound(self, probability: np.ndarray) -> np.ndarray:
-        calibrated = self.transform(probability)
-        if self.status != "available" or not self.lower_bin_bounds:
-            return np.full_like(calibrated, np.nan, dtype=np.float32)
-        bins = np.digitize(calibrated, np.asarray(self.lower_bin_edges), right=False)
-        return np.asarray(self.lower_bin_bounds, dtype=np.float32)[bins]
-
-    def lower_bound_tensor(self, probability: tf.Tensor) -> tf.Tensor:
-        """Exact calibrated/Wilson forward value with a smooth Platt STE gradient."""
-        if self.status != "available" or not self.lower_bin_bounds:
-            raise ValueError(f"P_glass calibration is unavailable: {self.status}.")
-        p = tf.clip_by_value(probability, 1.0e-7, 1.0 - 1.0e-7)
-        logit = tf.math.log(p / (1.0 - p))
-        smooth = tf.math.sigmoid(
-            tf.cast(self.coefficient, p.dtype) * logit + tf.cast(self.intercept, p.dtype)
-        )
-        if self.method == "isotonic" and self.x_thresholds:
-            x = tf.constant(self.x_thresholds, dtype=p.dtype)
-            y = tf.constant(self.y_thresholds, dtype=p.dtype)
-            right = tf.clip_by_value(tf.searchsorted(x, p, side="right"), 1, tf.size(x) - 1)
-            left = right - 1
-            x0, x1 = tf.gather(x, left), tf.gather(x, right)
-            y0, y1 = tf.gather(y, left), tf.gather(y, right)
-            fraction = tf.math.divide_no_nan(p - x0, x1 - x0)
-            isotonic = tf.where(p <= x[0], y[0], tf.where(p >= x[-1], y[-1], y0 + fraction * (y1 - y0)))
-            calibrated = smooth + tf.stop_gradient(isotonic - smooth)
-        else:
-            calibrated = smooth
-        bins = tf.searchsorted(
-            tf.constant(self.lower_bin_edges, dtype=p.dtype), calibrated, side="right"
-        )
-        discrete_lower = tf.gather(
-            tf.constant(self.lower_bin_bounds, dtype=p.dtype), bins
-        )
-        # The forward pass is exactly the same discrete lower bound used by
-        # ranking; the backward pass follows the smooth Platt surrogate.
-        return smooth + tf.stop_gradient(discrete_lower - smooth)
-
-
-@dataclass(frozen=True)
 class MultitaskCalibration:
     continuous: dict[str, ContinuousTaskCalibration]
-    probability: ProbabilityCalibration | None
 
     def to_dict(self) -> dict[str, object]:
         return {
             "continuous": {name: calibration.__dict__ for name, calibration in self.continuous.items()},
-            "probability": None if self.probability is None else self.probability.__dict__,
         }
 
 
@@ -290,15 +221,7 @@ def load_multitask_calibration(path: str | Path) -> MultitaskCalibration:
     continuous = {
         name: ContinuousTaskCalibration(**values) for name, values in payload.get("continuous", {}).items()
     }
-    probability_payload = payload.get("probability")
-    probability = None
-    if probability_payload is not None:
-        for key in (
-            "x_thresholds", "y_thresholds", "lower_bin_edges", "lower_bin_bounds", "lower_bin_counts"
-        ):
-            probability_payload[key] = tuple(probability_payload.get(key, ()))
-        probability = ProbabilityCalibration(**probability_payload)
-    return MultitaskCalibration(continuous, probability)
+    return MultitaskCalibration(continuous)
 
 
 def predict_output_samples(
@@ -759,17 +682,6 @@ def calibrate_uncertainty(
     ), distribution
 
 
-def _expected_calibration_error(labels: np.ndarray, probabilities: np.ndarray, bins: int = 10) -> float:
-    edges = np.linspace(0.0, 1.0, bins + 1)
-    assignments = np.clip(np.digitize(probabilities, edges[1:-1]), 0, bins - 1)
-    error = 0.0
-    for index in range(bins):
-        selected = assignments == index
-        if selected.any():
-            error += selected.mean() * abs(labels[selected].mean() - probabilities[selected].mean())
-    return float(error)
-
-
 def calibrate_multitask(
     models: list[keras.Model] | tuple[keras.Model, ...],
     data: PreparedData,
@@ -792,7 +704,7 @@ def calibrate_multitask(
     for task in CONTINUOUS_TASKS:
         # The primary task has the stronger CQR/Mondrian calibration path and
         # must not be duplicated as a weaker global residual multiplier.
-        if task in {"hardness", data.primary_task}:
+        if task == data.primary_task:
             continue
         if task not in data.active_tasks:
             continue
@@ -836,70 +748,8 @@ def calibrate_multitask(
             physical_lower_bound=structural_lower_bound(task, config.enforce_physical_bounds),
         )
 
-    probability: ProbabilityCalibration | None = None
-    if "P_glass" in data.active_tasks:
-        observed = data.calibration.task_masks["P_glass"].astype(bool) & selected_calibration
-        raw_labels = data.calibration.task_targets["P_glass"][observed]
-        is_binary = bool(np.all((raw_labels == 0.0) | (raw_labels == 1.0)))
-        labels = raw_labels.astype(np.int32)
-        raw = np.mean(
-            [np.asarray(output["P_glass"]).reshape(-1) for output in outputs], axis=0
-        )[observed]
-        positives, negatives = int(labels.sum()), int(labels.size - labels.sum())
-        enough = is_binary and (
-            labels.size >= config.minimum_calibration_labels
-            and positives >= config.minimum_calibration_positives
-            and negatives >= config.minimum_calibration_negatives
-        )
-        x_thresholds: tuple[float, ...] = ()
-        y_thresholds: tuple[float, ...] = ()
-        coefficient, intercept = 1.0, 0.0
-        if is_binary and labels.size >= 2 and np.unique(labels).size == 2:
-            logits = np.log(
-                np.clip(raw, 1.0e-7, 1.0 - 1.0e-7)
-                / np.clip(1.0 - raw, 1.0e-7, 1.0)
-            )
-            platt = LogisticRegression().fit(logits[:, None], labels)
-            coefficient, intercept = float(platt.coef_[0, 0]), float(platt.intercept_[0])
-            if config.probability_calibration == "isotonic":
-                estimator = IsotonicRegression(out_of_bounds="clip").fit(raw, labels)
-                x_thresholds = tuple(float(value) for value in estimator.X_thresholds_)
-                y_thresholds = tuple(float(value) for value in estimator.y_thresholds_)
-                calibrated = estimator.predict(raw)
-            else:
-                calibrated = platt.predict_proba(logits[:, None])[:, 1]
-        else:
-            calibrated = np.clip(raw, 0.0, 1.0)
-        edge_values = np.unique(np.quantile(
-            calibrated, np.linspace(0.0, 1.0, config.probability_lower_bound_bins + 1)[1:-1]
-        )) if calibrated.size else np.empty(0)
-        assignments = np.digitize(calibrated, edge_values, right=False)
-        z = NormalDist().inv_cdf(1.0 - config.alpha)
-        lower_bounds: list[float] = []
-        lower_counts: list[int] = []
-        for index in range(len(edge_values) + 1):
-            selected = labels[assignments == index]
-            count = selected.size
-            lower_counts.append(int(count))
-            if count == 0:
-                lower_bounds.append(float("nan"))
-                continue
-            rate = float(selected.mean())
-            denominator = 1.0 + z * z / count
-            centre = rate + z * z / (2.0 * count)
-            radius = z * np.sqrt(rate * (1.0 - rate) / count + z * z / (4.0 * count * count))
-            lower_bounds.append(max(0.0, (centre - radius) / denominator))
-        probability = ProbabilityCalibration(
-            config.probability_calibration, int(labels.size), positives, negatives,
-            "available" if enough else (
-                "unavailable_nonbinary_labels" if not is_binary else "unavailable_insufficient_class_counts"
-            ),
-            x_thresholds, y_thresholds, coefficient, intercept,
-            tuple(float(value) for value in edge_values), tuple(lower_bounds), tuple(lower_counts),
-            _expected_calibration_error(labels, calibrated) if labels.size else float("nan"),
-            float(np.mean(np.square(labels - calibrated))) if labels.size else float("nan"),
-        )
-    return MultitaskCalibration(continuous, probability)
+
+    return MultitaskCalibration(continuous)
 
 
 def predict_partition(

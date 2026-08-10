@@ -170,12 +170,17 @@ def _inputs(partition: ArrayPartition) -> dict[str, np.ndarray]:
     return partition_model_inputs(partition)
 
 
-def _targets(partition: ArrayPartition) -> dict[str, np.ndarray]:
+def _targets(
+    partition: ArrayPartition, emitted: set[str] | None = None
+) -> dict[str, np.ndarray]:
     targets = {task: values[:, None] for task, values in partition.task_targets.items()}
     targets["composition"] = partition.composition
     if partition.alloy_descriptors.shape[1] > 0:
         targets["alloy_descriptors"] = partition.alloy_descriptors
-    return targets
+    if emitted is None:
+        return targets
+    # Labels for heads the model does not emit would have nothing to train.
+    return {task: values for task, values in targets.items() if task in emitted}
 
 
 def _weights(partition: ArrayPartition) -> dict[str, np.ndarray]:
@@ -235,9 +240,6 @@ def train_once(data: PreparedData, config: ExperimentConfig, seed: int) -> Train
     model._primary_uncertainty_mode = config.model.primary_uncertainty_mode
     model._primary_quantiles = config.model.primary_quantiles
     model._continuous_aleatoric_tasks = config.model.continuous_aleatoric_tasks
-    model._gfa_consistency_weight = config.training.gfa_consistency_weight
-    model._gfa_target_correlation = config.training.gfa_target_correlation
-    model._gfa_min_joint_labels = config.training.gfa_min_joint_labels
     primary_task = config.data.primary_task
     if config.training.use_tail_aware_primary_loss:
         primary_loss = TailAwarePrimaryLoss(
@@ -251,24 +253,15 @@ def train_once(data: PreparedData, config: ExperimentConfig, seed: int) -> Train
         primary_loss = keras.losses.MeanAbsoluteError()
     else:
         primary_loss = keras.losses.MeanSquaredError()
-    losses = {
-        "hardness": keras.losses.MeanSquaredError(),
-        "P_glass": keras.losses.BinaryCrossentropy(),
-        "Tg": keras.losses.MeanSquaredError(),
-        "Tx": keras.losses.MeanSquaredError(),
-        "Tl": keras.losses.MeanSquaredError(),
-        "Delta_Tx": keras.losses.MeanSquaredError(),
-        "Dc": keras.losses.MeanSquaredError(),
-        "E": keras.losses.MeanSquaredError(),
-        "rho": keras.losses.MeanSquaredError(),
+    candidate_losses = {
         "YS": keras.losses.MeanSquaredError(),
         "UTS": keras.losses.MeanSquaredError(),
         "elongation": keras.losses.MeanSquaredError(),
         "composition": keras.losses.KLDivergence(),
     }
-    # The model retains legacy output heads for artifact compatibility, but the
-    # HEA configuration only enumerates trainable HEA tasks. Every unconfigured
-    # output is compiled with zero weight instead of remaining a required config key.
+    # Only compile heads the model actually emits.
+    emitted = set(model.output_names) if hasattr(model, "output_names") else set(model.output)
+    losses = {task: loss for task, loss in candidate_losses.items() if task in emitted}
     loss_weights = {
         task: float(config.training.task_loss_weights.get(task, 0.0)) for task in losses
     }

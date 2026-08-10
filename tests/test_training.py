@@ -54,10 +54,7 @@ def test_beta_controller_uses_epoch_mean_not_last_batch():
 
 
 def test_heteroscedastic_multitask_model_runs_one_training_step():
-    tasks = (
-        "hardness", "P_glass", "Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho",
-        "YS", "UTS", "elongation",
-    )
+    tasks = ("YS", "UTS", "elongation")
     means = {task: 0.0 for task in tasks}
     scales = {task: 1.0 for task in tasks}
     model = build_vibann(
@@ -67,7 +64,7 @@ def test_heteroscedastic_multitask_model_runs_one_training_step():
         np.zeros((5, 8), dtype=np.float32),
         primary_task="YS",
     )
-    losses = {task: ("binary_crossentropy" if task == "P_glass" else "mse") for task in tasks}
+    losses = {task: "mse" for task in tasks}
     # Keras 3 exposes this loss as "kl_divergence"; the Keras 2 alias is gone.
     losses["composition"] = "kl_divergence"
     model._primary_task = "YS"

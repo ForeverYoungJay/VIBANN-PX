@@ -1,4 +1,4 @@
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import pytest
 
@@ -24,16 +24,71 @@ def test_config_round_trip(tmp_path):
     assert actual.model.categorical_embedding_dim == 4
     assert actual.data.use_composition_edge_terms
     assert "heat_of_fusion" in actual.data.descriptor_log_columns
-    assert actual.model.hardness_exponent_min > 0.0
     assert actual.data.process_numeric_columns == ("rolling_pct", "T_anneal", "t_anneal")
     assert actual.data.process_log1p_columns == ("t_anneal",)
     assert actual.data.process_indicator_features == ("has_rolling", "has_anneal")
     assert actual.data.canonicalize_process_route
-    assert actual.data.glass_probability_column == "P_glass"
+    assert actual.data.yield_strength_column == "YS"
     assert actual.data.simplex_tolerance == 0.02
     assert set(actual.training.task_loss_weights) == {
         "YS", "UTS", "elongation", "composition"
     }
+
+
+def test_paper_baseline_does_not_drift_from_the_main_config():
+    """paper_baseline is a full parameter dump of the same study.
+
+    It validated happily while still carrying the stale 1-8 decoder range, so
+    nothing flagged that it could neither reconstruct the widest alloys nor
+    forbid single-element designs. Only an explicit whitelist catches that.
+    """
+    main = ExperimentConfig.load("configs/new_hea_dataset.json")
+    baseline = ExperimentConfig.load("configs/paper_baseline.json")
+    intentional = {"mat2vec_path"}
+    for section in ("data", "model", "training", "uncertainty", "design"):
+        left, right = asdict(getattr(main, section)), asdict(getattr(baseline, section))
+        drifted = {key for key in left if left[key] != right[key]} - intentional
+        assert not drifted, f"{section} drifted from the main config: {sorted(drifted)}"
+
+
+def test_decoder_range_spans_the_observed_element_counts():
+    # The dataset holds 2-10 non-zero elements and no single-element alloy.
+    for path in ("configs/new_hea_dataset.json", "configs/paper_baseline.json"):
+        config = ExperimentConfig.load(path)
+        assert config.model.decoder_min_elements <= 2
+        assert config.model.decoder_max_elements >= 10, path
+
+
+def test_ys_elongation_variant_differs_only_in_its_design_section():
+    """inverse-design refuses any config whose non-design sections drifted.
+
+    The two-objective variant must therefore stay a pure design override of the
+    main config, or it silently stops being usable against a trained ensemble.
+    """
+    main = ExperimentConfig.load("configs/new_hea_dataset.json")
+    variant = ExperimentConfig.load("configs/new_hea_ys_elongation.json")
+    assert variant.data == main.data
+    assert variant.model == main.model
+    assert variant.training == main.training
+    assert variant.uncertainty == main.uncertainty
+    assert set(variant.design.objective_weights) == {"YS", "elongation"}
+    assert variant.design != main.design
+
+
+def test_design_element_range_must_sit_inside_the_reconstruction_range():
+    config = ExperimentConfig()
+    assert config.model.decoder_min_elements <= config.design.design_min_elements
+    assert config.design.design_max_elements <= config.model.decoder_max_elements
+    with pytest.raises(ValueError, match="design element limits"):
+        replace(
+            config,
+            design=replace(config.design, design_max_elements=config.model.decoder_max_elements + 1),
+        ).validate()
+    with pytest.raises(ValueError, match="design element limits"):
+        replace(
+            config,
+            design=replace(config.design, design_min_elements=config.model.decoder_min_elements - 1),
+        ).validate()
 
 
 def test_config_validation_fails_before_model_build():

@@ -179,34 +179,6 @@ class PositivePhysicalHead(keras.layers.Layer):
 
 
 @keras.utils.register_keras_serializable(package="VIBANN")
-class OrderedThermalHead(keras.layers.Layer):
-    """Guarantee 0 < Tg < Tx < Tl in physical units, then standardize."""
-
-    def __init__(self, task_means: dict[str, float], task_scales: dict[str, float], **kwargs: Any):
-        super().__init__(**kwargs)
-        self.task_means = {key: float(task_means[key]) for key in ("Tg", "Tx", "Tl", "Delta_Tx")}
-        self.task_scales = {key: float(task_scales[key]) for key in ("Tg", "Tx", "Tl", "Delta_Tx")}
-        self.head = keras.layers.Dense(3, name="raw")
-
-    def call(self, latent: tf.Tensor) -> tuple[tf.Tensor, tf.Tensor, tf.Tensor, tf.Tensor]:
-        raw = self.head(latent)
-        ln2 = np.log(2.0)
-        tg_ref = max(abs(self.task_means["Tg"]), self.task_scales["Tg"], 1.0) / ln2
-        dx_ref = max(abs(self.task_means["Delta_Tx"]), self.task_scales["Delta_Tx"], 1.0) / ln2
-        liquid_gap = max(self.task_means["Tl"] - self.task_means["Tx"], self.task_scales["Tl"], 1.0) / ln2
-        tg_p = tf.nn.softplus(raw[:, 0:1]) * tf.cast(tg_ref, raw.dtype)
-        delta_p = tf.nn.softplus(raw[:, 1:2]) * tf.cast(dx_ref, raw.dtype)
-        tx_p = tg_p + delta_p
-        tl_p = tx_p + tf.nn.softplus(raw[:, 2:3]) * tf.cast(liquid_gap, raw.dtype)
-        def standardize(value: tf.Tensor, key: str) -> tf.Tensor:
-            return (value - self.task_means[key]) / self.task_scales[key]
-        return standardize(tg_p, "Tg"), standardize(tx_p, "Tx"), standardize(tl_p, "Tl"), standardize(delta_p, "Delta_Tx")
-
-    def get_config(self) -> dict[str, Any]:
-        return {**super().get_config(), "task_means": self.task_means, "task_scales": self.task_scales}
-
-
-@keras.utils.register_keras_serializable(package="VIBANN")
 class OrderedStrengthHead(keras.layers.Layer):
     """Guarantee positive yield strength and UTS >= YS in physical units."""
 
@@ -335,7 +307,8 @@ class HeteroscedasticVIBANN(keras.Model):
             primary_weights = None if sample_weight is None else sample_weight.get(primary)
             if primary_weights is not None:
                 primary_weights = tf.cast(tf.reshape(primary_weights, (-1, 1)), mean.dtype)
-            for quantile in getattr(self, "_primary_quantiles", ()):
+            quantiles = tuple(getattr(self, "_primary_quantiles", ()))
+            for quantile in quantiles:
                 prediction = y_pred[f"{primary}_q{int(round(100 * quantile)):02d}"]
                 error = target - prediction
                 q = tf.cast(quantile, mean.dtype)
@@ -343,6 +316,11 @@ class HeteroscedasticVIBANN(keras.Model):
                 if primary_weights is not None:
                     pinball = pinball * primary_weights
                 quantile_loss += tf.reduce_mean(pinball)
+            # Average, do not sum. Summing makes the quantile term scale with the
+            # number of heads, so changing the quantile grid silently rescales
+            # this objective against the point loss and breaks comparability
+            # between runs.
+            quantile_loss /= tf.cast(max(len(quantiles), 1), mean.dtype)
             total_loss = base_loss + tf.cast(
                 getattr(self, "_quantile_loss_weight", 1.0), mean.dtype
             ) * quantile_loss
@@ -383,36 +361,6 @@ class HeteroscedasticVIBANN(keras.Model):
                 task_mse, task_nll = tf.reduce_mean(task_squared), tf.reduce_mean(task_nll)
             weight = tf.cast(getattr(self, "_task_loss_weights", {}).get(task, 0.0), task_mean.dtype)
             total_loss += weight * (task_nll - task_mse)
-        consistency_weight = float(getattr(self, "_gfa_consistency_weight", 0.0))
-        if consistency_weight > 0.0 and all(name in y_pred for name in ("P_glass", "Delta_Tx", "Dc")):
-            probability = tf.reshape(y_pred["P_glass"], (-1,))
-            consistency = tf.cast(0.0, probability.dtype)
-            for task in ("Delta_Tx", "Dc"):
-                if sample_weight is None:
-                    joint_weight = tf.ones_like(probability)
-                else:
-                    p_weight = tf.cast(tf.reshape(sample_weight.get("P_glass"), (-1,)), probability.dtype)
-                    t_weight = tf.cast(tf.reshape(sample_weight.get(task), (-1,)), probability.dtype)
-                    joint_weight = tf.minimum(p_weight, t_weight)
-                joint_count = tf.reduce_sum(tf.cast(joint_weight > 0.0, probability.dtype))
-                denominator = tf.reduce_sum(joint_weight)
-                minimum_joint = tf.cast(
-                    getattr(self, "_gfa_min_joint_labels", 8), probability.dtype
-                )
-                available = tf.cast(joint_count >= minimum_joint, probability.dtype)
-                denominator = tf.maximum(denominator, tf.cast(1.0e-6, probability.dtype))
-                value = tf.reshape(y_pred[task], (-1,))
-                p_center = probability - tf.reduce_sum(joint_weight * probability) / denominator
-                v_center = value - tf.reduce_sum(joint_weight * value) / denominator
-                covariance = tf.reduce_sum(joint_weight * p_center * v_center) / denominator
-                p_variance = tf.reduce_sum(joint_weight * tf.square(p_center)) / denominator
-                v_variance = tf.reduce_sum(joint_weight * tf.square(v_center)) / denominator
-                correlation = covariance / tf.sqrt(tf.maximum(p_variance * v_variance, 1.0e-8))
-                target_correlation = tf.cast(
-                    getattr(self, "_gfa_target_correlation", 0.10), probability.dtype
-                )
-                consistency += available * tf.nn.relu(target_correlation - correlation)
-            total_loss += tf.cast(consistency_weight, probability.dtype) * consistency
         return total_loss
 
 
@@ -441,6 +389,12 @@ class SparseSimplexDecoder(keras.layers.Layer):
         self.n_elements = int(n_elements)
         self.min_elements = int(min_elements)
         self.max_elements = min(int(max_elements), self.n_elements)
+        # Reconstruction must span the cardinalities present in the data, while
+        # inverse design usually wants a narrower, more synthesizable range.
+        # These overrides let the design stage tighten the support without
+        # retraining or crippling the autoencoder. See set_design_element_range.
+        self.active_min_elements = self.min_elements
+        self.active_max_elements = self.max_elements
         self.presence_threshold = float(presence_threshold)
         self.sparsity_weight = float(sparsity_weight)
         self.temperature = float(temperature)
@@ -472,7 +426,7 @@ class SparseSimplexDecoder(keras.layers.Layer):
         requested = tf.reduce_sum(
             tf.cast(relaxed >= tf.cast(self.presence_threshold, logits.dtype), tf.int32), axis=1
         )
-        requested = tf.clip_by_value(requested, self.min_elements, self.max_elements)
+        requested = tf.clip_by_value(requested, self.active_min_elements, self.active_max_elements)
         order = tf.argsort(logits, axis=1, direction="DESCENDING")
         rank = tf.argsort(order, axis=1)
         hard = tf.cast(rank < requested[:, None], logits.dtype)
@@ -1045,6 +999,38 @@ def load_mat2vec_embeddings(
     return matrix
 
 
+def set_design_element_range(
+    model: keras.Model, min_elements: int | None, max_elements: int | None
+) -> int:
+    """Narrow the decoder's active support for inverse design only.
+
+    The trained reconstruction range must cover the cardinalities that appear in
+    the data, otherwise the autoencoder cannot represent its own training rows.
+    Candidate generation is a separate question: it usually wants fewer elements
+    than the widest alloy on record. Passing ``None`` restores the trained range.
+    Returns the number of decoders that were adjusted.
+    """
+    count, stack, visited = 0, list(model.layers), set()
+    while stack:
+        layer = stack.pop()
+        if id(layer) in visited:
+            continue
+        visited.add(id(layer))
+        if isinstance(layer, SparseSimplexDecoder):
+            low = layer.min_elements if min_elements is None else int(min_elements)
+            high = layer.max_elements if max_elements is None else int(max_elements)
+            if not layer.min_elements <= low <= high <= layer.max_elements:
+                raise ValueError(
+                    f"Design element range [{low}, {high}] must sit inside the trained "
+                    f"reconstruction range [{layer.min_elements}, {layer.max_elements}]."
+                )
+            layer.active_min_elements, layer.active_max_elements = low, high
+            count += 1
+        if isinstance(layer, keras.Model):
+            stack.extend(layer.layers)
+    return count
+
+
 def set_yield_gradient_block(model: keras.Model, active: bool) -> int:
     """Toggle the UTS head's ``stop_gradient`` on its YS input branch.
 
@@ -1241,21 +1227,6 @@ def build_vibann(
             name=f"{primary_task}_log_variance",
         )(primary_hidden)
 
-    hardness = PositivePhysicalHead(
-        task_means["hardness"], task_scales["hardness"], name="hardness"
-    )(predictor_latent)
-
-    glass_probability = keras.layers.Dense(1, activation="sigmoid", name="P_glass")(predictor_latent)
-    tg, tx, tl, delta_tx = OrderedThermalHead(task_means, task_scales, name="thermal_order")(
-        predictor_latent
-    )
-    tg = keras.layers.Identity(name="Tg")(tg)
-    tx = keras.layers.Identity(name="Tx")(tx)
-    tl = keras.layers.Identity(name="Tl")(tl)
-    delta_tx = keras.layers.Identity(name="Delta_Tx")(delta_tx)
-    dc = PositivePhysicalHead(task_means["Dc"], task_scales["Dc"], name="Dc")(predictor_latent)
-    elastic_modulus = PositivePhysicalHead(task_means["E"], task_scales["E"], name="E")(predictor_latent)
-    density = PositivePhysicalHead(task_means["rho"], task_scales["rho"], name="rho")(predictor_latent)
     if primary_task == "YS":
         yield_strength = keras.layers.Identity(name="YS")(primary_prediction)
         ultimate_strength = UltimateStrengthAboveYieldHead(
@@ -1292,15 +1263,6 @@ def build_vibann(
     else:
         reconstruction = SoftmaxSimplexDecoder(n_elements, name="composition")(decoded)
     outputs: dict[str, tf.Tensor] = {
-        "hardness": hardness,
-        "P_glass": glass_probability,
-        "Tg": tg,
-        "Tx": tx,
-        "Tl": tl,
-        "Delta_Tx": delta_tx,
-        "Dc": dc,
-        "E": elastic_modulus,
-        "rho": density,
         "YS": yield_strength,
         "UTS": ultimate_strength,
         "elongation": elongation,
@@ -1425,7 +1387,6 @@ CUSTOM_OBJECTS = {
     "PositiveQuantileHead": PositiveQuantileHead,
     "PrimaryPointWithinBand": PrimaryPointWithinBand,
     "PositivePhysicalHead": PositivePhysicalHead,
-    "OrderedThermalHead": OrderedThermalHead,
     "OrderedStrengthHead": OrderedStrengthHead,
     "UltimateStrengthAboveYieldHead": UltimateStrengthAboveYieldHead,
     "DisentangledFusion": DisentangledFusion,

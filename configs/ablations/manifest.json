@@ -39,7 +39,11 @@
     "physics27_descriptors": {
       "data": {
         "descriptor_exclude_columns": [
-          "atomic_number", "atomic_weight", "period", "group", "pettifor_number"
+          "atomic_number",
+          "atomic_weight",
+          "period",
+          "group",
+          "pettifor_number"
         ]
       }
     },

@@ -9,6 +9,7 @@ from VIBANN.inverse_design import (
     _nearest_distances,
     _pareto_front,
     _unique_compositions,
+    design_robust_columns,
     rank_multiobjective_table,
     robust_column_name,
 )
@@ -100,6 +101,34 @@ def test_robust_column_follows_the_objective_direction():
     assert robust_column_name("elongation", "minimize") == "upper_bound_elongation"
     with pytest.raises(ValueError, match="direction"):
         robust_column_name("YS", "sideways")
+
+
+def test_constraint_only_task_gets_a_robust_column_and_filters_candidates():
+    """UTS enters as a floor, not as an objective.
+
+    Building the robust-column map from objective_directions alone left such a
+    task without any bound, so the recommended "UTS as a minimum constraint"
+    configuration raised instead of running.
+    """
+    design = DesignConfig(
+        objective_weights={"YS": 1.0, "elongation": 1.0},
+        objective_directions={"YS": "maximize", "elongation": "maximize"},
+        minimum_constraints={"UTS": 800.0},
+    )
+    columns = design_robust_columns(design)
+    # A floor is met conservatively by the lower bound, so it is maximize-like.
+    assert columns["UTS"] == "lower_bound_UTS"
+
+    table = pd.DataFrame({
+        "lower_bound_YS": [500.0, 900.0, 700.0],
+        "lower_bound_elongation": [20.0, 5.0, 12.0],
+        "lower_bound_UTS": [1200.0, 400.0, 850.0],
+    })
+    ranked = rank_multiobjective_table(table, design)
+    assert list(ranked["feasible"]) == [True, False, True]
+    # The infeasible candidate is excluded from the front even though it has
+    # the single best YS.
+    assert not bool(ranked["pareto_optimal"][1])
 
 
 def test_minimized_objective_prefers_the_conservative_upper_bound():

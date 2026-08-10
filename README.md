@@ -226,6 +226,26 @@ uv run --no-sync python scripts/run_ood_holdout.py --no-baseline \
 
 ## 多目标反向设计
 
+### 目标集合由数据的相关结构决定
+
+`YS` 与 `UTS` 的 Pearson 相关为 **0.88**（n=415），而 `YS` 与 `elongation` 为 **−0.52**（n=477）。同时最大化 YS 和 UTS 等于对强度轴重复计权，而 UTS 只有 438 条标签、校准有效组仅 46 个。强度—塑性权衡才是这份数据里真实存在的冲突。
+
+2-epoch smoke 上的实测差异很明显：
+
+| 目标集合 | hypervolume | 贡献点 | 退化 |
+|---|---|---|---|
+| YS + UTS + elongation | 0.0 | 0 / 373 | 是（短板全在 UTS，0.137σ） |
+| **YS + elongation** | **0.0153** | **373 / 373** | 否 |
+
+因此论文主结果应报告 **YS–elongation 二目标 front**（`configs/new_hea_ys_elongation.json`，只覆盖 `design` 段，可直接套用同一个训练好的 ensemble），UTS 作为候选报告指标或最低约束；三目标配置保留为消融。
+
+### 生成基数与重建基数分离
+
+数据的元素数分布是 2–10（`{2:42, 3:119, 4:176, 5:416, 6:299, 7:71, 8:4, 9:7, 10:1}`），没有单元素合金。`model.decoder_{min,max}_elements` 因此设为 **2–10**：解码器必须能重建自己的训练行，此前的 1–8 让 8 条 9–10 元记录在 hard inference 下无法复原，同时又允许生成数据中根本不存在的单元素材料。
+
+候选复杂度改由 `design.design_{min,max}_elements`（默认 **2–8**）独立控制，`set_design_element_range` 在设计阶段收窄解码器的活跃支撑，训练后无需重训。配置校验强制 `decoder_min ≤ design_min ≤ design_max ≤ decoder_max`——设计范围只能收窄、不能超出解码器学过的区间。
+
+
 默认鲁棒目标为 `YS`, `UTS`, `elongation`。排序和梯度精修使用同一组校准后的**方向相关**单侧界：`maximize` 目标用下界（LCB），`minimize` 目标用上界（UCB），两者都保守；候选表同时导出 `lower_bound_*` 和 `upper_bound_*`。`minimum_constraints` 只能作用于 `maximize` 目标，否则配置校验直接报错。每个精修候选使用随机 Chebyshev 标量化方向，滚动理想点避免长迭代饱和。最小性能约束在精修阶段以可行性惩罚生效，最终 Pareto front 仅由可行候选构建。
 
 `UTS = YS + gap` 的结构约束在训练时对 YS 分支保持 `stop_gradient`，使 UTS 残差不会移动主任务头；**梯度精修前会显式关闭该阻断**（`set_yield_gradient_block`），否则前向值含 YS 而梯度只含 gap，优化方向不完整。

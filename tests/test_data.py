@@ -18,14 +18,15 @@ from VIBANN.data import (
 
 
 def _synthetic_frame(n_compositions=80):
+    """Two process variants per composition, so groups span several rows."""
     rng = np.random.default_rng(7)
     composition = rng.dirichlet(np.ones(5), size=n_compositions)
     rows = []
     for index, comp in enumerate(composition):
-        for load in (0.5, 1.0):
-            hardness = 800.0 + 900.0 * comp[0] + 50.0 * load + index
-            rows.append([*comp, load, hardness])
-    return pd.DataFrame(rows, columns=["B", "Fe", "Nb", "W", "Co", "Load", "HV"])
+        for rolling in (0.0, 40.0):
+            strength = 800.0 + 900.0 * comp[0] + 2.0 * rolling + index
+            rows.append([*comp, rolling, strength])
+    return pd.DataFrame(rows, columns=["B", "Fe", "Nb", "W", "Co", "rolling_pct", "YS"])
 
 
 def test_group_split_has_no_composition_leakage():
@@ -174,27 +175,24 @@ def test_process_route_is_canonicalized_with_train_only_vocabulary():
 
 def test_incomplete_multitask_labels_are_masked_not_dropped():
     frame = _synthetic_frame()
-    frame["P_glass"] = np.nan
-    frame.loc[frame.index[:20], "P_glass"] = np.tile([0.0, 1.0], 10)
-    frame["Tg"] = np.nan
-    frame.loc[frame.index[::3], "Tg"] = 650.0
-    frame["Tx"] = np.nan
-    frame.loc[frame.index[::6], "Tx"] = 710.0
-    frame.loc[frame.index[-10:], "HV"] = np.nan
-    frame.loc[frame.index[-10:], "Load"] = np.nan
+    frame["UTS"] = np.nan
+    frame.loc[frame.index[:20], "UTS"] = 1200.0
+    frame["elongation_pct"] = np.nan
+    frame.loc[frame.index[::3], "elongation_pct"] = 18.0
+    frame.loc[frame.index[-10:], "YS"] = np.nan
     data = prepare_data(frame, DataConfig(split_candidates=8))
     all_partitions = (data.train, data.validation, data.calibration, data.test)
-    assert sum(part.task_masks["P_glass"].sum() for part in all_partitions) == 20
-    assert sum(part.task_masks["hardness"].sum() for part in all_partitions) == len(frame) - 10
-    assert sum(part.task_masks["Delta_Tx"].sum() for part in all_partitions) > 0
+    assert sum(part.task_masks["UTS"].sum() for part in all_partitions) == 20
+    assert sum(part.task_masks["YS"].sum() for part in all_partitions) == len(frame) - 10
+    assert sum(part.task_masks["elongation"].sum() for part in all_partitions) > 0
     for partition in all_partitions:
-        missing = partition.task_masks["Tg"] == 0
-        assert np.all(partition.task_targets["Tg"][missing] == 0.0)
+        missing = partition.task_masks["elongation"] == 0
+        assert np.all(partition.task_targets["elongation"][missing] == 0.0)
 
 
 def test_property_only_source_may_omit_load_column(tmp_path):
-    frame = pd.DataFrame({"B": [0.5], "Fe": [0.5], "Tg": [700.0]})
-    path = tmp_path / "thermal_only.csv"
+    frame = pd.DataFrame({"B": [0.5], "Fe": [0.5], "elongation_pct": [12.0]})
+    path = tmp_path / "elongation_only.csv"
     frame.to_csv(path, index=False)
     loaded = load_dataset(path)
     assert "Load" in loaded
@@ -300,12 +298,14 @@ def test_prepare_data_uses_protocol_holdout_instead_of_random_test_split():
 
 
 def test_configured_units_are_converted_to_canonical_units(tmp_path):
-    frame = pd.DataFrame({"B": [0.5], "Fe": [0.5], "Load": [1000.0], "HV": [500.0], "Tg": [426.85]})
+    frame = pd.DataFrame(
+        {"B": [0.5], "Fe": [0.5], "Load": [1000.0], "YS": [500.0], "t_anneal": [30.0]}
+    )
     path = tmp_path / "units.csv"
     frame.to_csv(path, index=False)
-    loaded = load_dataset(path, DataConfig(column_units={"Load": "mN", "Tg": "C"}))
+    loaded = load_dataset(path, DataConfig(column_units={"Load": "mN", "t_anneal": "min"}))
     assert np.isclose(loaded.loc[0, "Load"], 1.0)
-    assert np.isclose(loaded.loc[0, "Tg"], 700.0)
+    assert np.isclose(loaded.loc[0, "t_anneal"], 1800.0)
 
 
 def test_descriptor_table_is_aligned_and_standardized(tmp_path):

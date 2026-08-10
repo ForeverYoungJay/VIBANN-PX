@@ -87,21 +87,15 @@ def test_tail_hit_rate_is_one_for_strictly_monotone_predictions():
 
 
 def test_multitask_evaluation_uses_each_task_mask_and_physical_scale():
-    tasks = (
-        "P_glass", "Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho",
-        "YS", "UTS", "elongation",
-    )
+    tasks = ("YS", "UTS", "elongation")
     targets = {task: np.array([0.0, 1.0, 0.0], dtype=np.float32) for task in tasks}
     masks = {task: np.array([1.0, 1.0, 0.0], dtype=np.float32) for task in tasks}
     predictions = {task: values[:, None].copy() for task, values in targets.items()}
     means = {task: 100.0 for task in tasks}
     scales = {task: 10.0 for task in tasks}
-    means["P_glass"], scales["P_glass"] = 0.0, 1.0
     report = evaluate_multitask_predictions(targets, masks, predictions, means, scales)
-    assert report["P_glass"]["count"] == 2
-    assert report["P_glass"]["accuracy_at_0_5"] == 1.0
-    assert report["Tg"]["count"] == 2
-    assert report["Tg"]["rmse"] == 0.0
+    assert report["YS"]["count"] == 2
+    assert report["YS"]["rmse"] == 0.0
 
 
 def test_irreducible_noise_floor_isolates_rows_the_model_cannot_separate():

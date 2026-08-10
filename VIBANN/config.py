@@ -8,26 +8,17 @@ from typing import Any
 import json
 
 
-CONTINUOUS_TASKS: tuple[str, ...] = (
-    "hardness", "Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho",
-    "YS", "UTS", "elongation",
-)
-SUPERVISED_TASKS: tuple[str, ...] = ("hardness", "P_glass", *CONTINUOUS_TASKS[1:])
+# The metallic-glass study this project grew out of is finished. Only the HEA
+# mechanical targets remain; the former BMG heads carried zero loss weight and
+# no labels, so they were pure inference cost and dead configuration surface.
+CONTINUOUS_TASKS: tuple[str, ...] = ("YS", "UTS", "elongation")
+SUPERVISED_TASKS: tuple[str, ...] = CONTINUOUS_TASKS
 
 
 @dataclass(frozen=True)
 class DataConfig:
     primary_task: str = "YS"
     load_column: str = "Load"
-    target_column: str = "HV"
-    glass_probability_column: str = "P_glass"
-    tg_column: str = "Tg"
-    tx_column: str = "Tx"
-    tl_column: str = "Tl"
-    delta_tx_column: str = "Delta_Tx"
-    critical_diameter_column: str = "Dc"
-    elastic_modulus_column: str = "E"
-    density_column: str = "rho"
     yield_strength_column: str = "YS"
     ultimate_tensile_strength_column: str = "UTS"
     elongation_column: str = "elongation_pct"
@@ -48,7 +39,6 @@ class DataConfig:
     temporal_cutoff: int | None = None
     column_units: dict[str, str] = field(default_factory=dict)
     minimum_task_labels: int = 2
-    delta_tx_consistency_tolerance: float = 5.0
     process_numeric_columns: tuple[str, ...] = ("rolling_pct", "T_anneal", "t_anneal")
     process_categorical_columns: tuple[str, ...] = ("process_route",)
     process_log1p_columns: tuple[str, ...] = ("t_anneal",)
@@ -153,8 +143,12 @@ class ModelConfig:
     token_fusion: str = "gated_sum"
     token_gate_balance_weight: float = 1.0e-3
     decoder_active_elements: int | None = None  # legacy alias for decoder_max_elements
-    decoder_min_elements: int = 1
-    decoder_max_elements: int = 8
+    # Reconstruction range. It must span the cardinalities present in the data
+    # (the HEA table holds 2-10 non-zero elements), otherwise hard inference
+    # cannot reproduce the widest training alloys. Candidate complexity is
+    # controlled separately by design.design_{min,max}_elements.
+    decoder_min_elements: int = 2
+    decoder_max_elements: int = 10
     decoder_presence_threshold: float = 0.50
     decoder_sparsity_weight: float = 1.0e-3
     decoder_gumbel_temperature: float = 0.67
@@ -163,11 +157,6 @@ class ModelConfig:
     chemical_target_kl_per_dim: float = 0.15
     context_target_kl_per_dim: float = 0.10
     beta_adjustment_factor: float = 1.05
-    hardness_exponent_min: float = 0.01
-    hardness_exponent_max: float = 1.50
-    hardness_uncertainty_mode: str = "cqr"
-    hardness_quantiles: tuple[float, ...] = (0.05, 0.10, 0.50, 0.90, 0.95)
-    hardness_point_upper_quantile: float = 0.95
     primary_uncertainty_mode: str = "cqr"
     primary_quantiles: tuple[float, ...] = (0.05, 0.10, 0.50, 0.90, 0.95)
     primary_point_upper_quantile: float = 0.95
@@ -191,9 +180,6 @@ class TrainingConfig:
     primary_tail_loss_weight: float = 1.0
     quantile_loss_weight: float = 1.0
     alloy_descriptor_loss_weight: float = 0.25
-    gfa_consistency_weight: float = 0.0
-    gfa_target_correlation: float = 0.10
-    gfa_min_joint_labels: int = 8
     task_loss_weights: dict[str, float] = field(
         default_factory=lambda: {
             "YS": 1.0,
@@ -243,6 +229,11 @@ class DesignConfig:
     uncertainty_multiplier: float = 2.5
     peak_mean_quantile: float = 0.98
     peak_lcb_quantile: float = 0.85
+    # Candidate complexity, independent of the decoder's reconstruction range.
+    # Designs are kept simpler than the widest alloy on record so that proposals
+    # stay synthesizable, without limiting what the autoencoder can represent.
+    design_min_elements: int = 2
+    design_max_elements: int = 8
     proposal_count: int = 20_000
     candidate_count: int = 200
     gradient_steps: int = 1000
@@ -286,8 +277,8 @@ class ExperimentConfig:
             and self.data.max_tokens > len(self.data.element_columns)
         ):
             errors.append("data.max_tokens cannot exceed the element vocabulary size")
-        if self.data.minimum_task_labels < 1 or self.data.delta_tx_consistency_tolerance < 0.0:
-            errors.append("task label minimum must be positive and Delta_Tx tolerance non-negative")
+        if self.data.minimum_task_labels < 1:
+            errors.append("data.minimum_task_labels must be positive")
         if not 0.0 <= self.data.simplex_tolerance < 1.0:
             errors.append("data.simplex_tolerance must be in [0, 1)")
         if self.data.primary_task != "YS":
@@ -384,6 +375,19 @@ class ExperimentConfig:
             errors.append("model.dropout_rate must be in [0, 1)")
         if not 1 <= self.model.decoder_min_elements <= self.model.decoder_max_elements:
             errors.append("decoder element limits must satisfy 1 <= min <= max")
+        # The design range narrows the trained support; it can never widen it,
+        # because the decoder was never fitted outside its reconstruction range.
+        if not (
+            self.model.decoder_min_elements
+            <= self.design.design_min_elements
+            <= self.design.design_max_elements
+            <= self.model.decoder_max_elements
+        ):
+            errors.append(
+                "design element limits must satisfy model.decoder_min_elements <= "
+                "design.design_min_elements <= design.design_max_elements <= "
+                "model.decoder_max_elements"
+            )
         if (
             self.model.decoder_active_elements is not None
             and self.model.decoder_active_elements < self.model.decoder_min_elements
@@ -393,8 +397,6 @@ class ExperimentConfig:
             errors.append("model.decoder_presence_threshold must be in (0, 1)")
         if self.model.decoder_gumbel_temperature <= 0.0:
             errors.append("model.decoder_gumbel_temperature must be positive")
-        if not 0.0 < self.model.hardness_exponent_min < self.model.hardness_exponent_max:
-            errors.append("hardness exponents must satisfy 0 < min < max")
         if self.model.primary_uncertainty_mode not in {"gaussian_nll", "cqr"}:
             errors.append("model.primary_uncertainty_mode must be gaussian_nll or cqr")
         quantiles = self.model.primary_quantiles
@@ -412,7 +414,7 @@ class ExperimentConfig:
                 "physical edge bias requires both data.descriptor_path and "
                 "data.mixing_enthalpy_path; disable it when curated pair data are unavailable"
             )
-        allowed_aleatoric = set(CONTINUOUS_TASKS).difference({"hardness"})
+        allowed_aleatoric = set(CONTINUOUS_TASKS)
         if not set(self.model.continuous_aleatoric_tasks).issubset(allowed_aleatoric):
             errors.append("model.continuous_aleatoric_tasks contains an unsupported task")
         expected_tasks = {"YS", "UTS", "elongation", "composition"}
@@ -427,18 +429,12 @@ class ExperimentConfig:
             errors.append("training epochs, batch size, and learning rate must be positive")
         if not isinstance(self.training.use_tail_aware_primary_loss, bool):
             errors.append("training.use_tail_aware_primary_loss must be boolean")
-        if self.training.gfa_consistency_weight < 0.0:
-            errors.append("training.gfa_consistency_weight must be non-negative")
         if not 0.0 < self.training.primary_tail_quantile < 1.0:
             errors.append("training.primary_tail_quantile must be in (0, 1)")
         if self.training.primary_tail_alpha < 0.0 or self.training.primary_tail_loss_weight < 0.0:
             errors.append("primary tail alpha and loss weight must be non-negative")
         if self.training.alloy_descriptor_loss_weight < 0.0:
             errors.append("training.alloy_descriptor_loss_weight must be non-negative")
-        if not -1.0 <= self.training.gfa_target_correlation <= 1.0:
-            errors.append("training.gfa_target_correlation must be in [-1, 1]")
-        if self.training.gfa_min_joint_labels < 2:
-            errors.append("training.gfa_min_joint_labels must be at least 2")
         if self.uncertainty.backend not in {"deep_ensemble", "mc_dropout"}:
             errors.append("uncertainty.backend must be deep_ensemble or mc_dropout")
         if len(set(self.training.seeds)) != len(self.training.seeds):

@@ -10,7 +10,7 @@ from statistics import NormalDist
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score, roc_auc_score
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 
 from .uncertainty import (
     ContinuousTaskCalibration,
@@ -391,33 +391,11 @@ def evaluate_multitask_predictions(
     """Evaluate every task on its own observed subset."""
     result: dict[str, dict[str, float | int]] = {}
     for task in SUPERVISED_TASKS:
-        if task == "hardness":
-            continue
         observed = np.asarray(masks[task], dtype=bool).reshape(-1)
         if observed.sum() == 0:
             continue
         actual = np.asarray(targets[task]).reshape(-1)[observed]
         predicted = np.asarray(predictions[task]).reshape(-1)[observed]
-        if task == "P_glass":
-            probability = np.clip(predicted, 1.0e-7, 1.0 - 1.0e-7)
-            metrics: dict[str, float | int] = {
-                "count": int(observed.sum()),
-                "binary_cross_entropy": float(
-                    -np.mean(actual * np.log(probability) + (1.0 - actual) * np.log1p(-probability))
-                ),
-                "brier_score": float(np.mean(np.square(actual - probability))),
-            }
-            is_binary = np.all((actual == 0.0) | (actual == 1.0))
-            if is_binary:
-                labels = actual.astype(np.int32)
-                metrics["accuracy_at_0_5"] = float(np.mean(labels == (probability >= 0.5)))
-                metrics["roc_auc"] = (
-                    float(roc_auc_score(labels, probability))
-                    if np.unique(labels).size == 2
-                    else float("nan")
-                )
-            result[task] = metrics
-            continue
         mean, scale = task_means[task], task_scales[task]
         result[task] = asdict(regression_metrics(actual * scale + mean, predicted * scale + mean))
     return result
@@ -434,13 +412,10 @@ def multitask_prediction_table(
     """Build an all-row table; missing observations remain NaN."""
     table = pd.DataFrame({"source_row": np.asarray(row_index).reshape(-1)})
     for task in SUPERVISED_TASKS:
-        if task == "hardness":
-            continue
         predicted = np.asarray(predictions[task]).reshape(-1)
         actual = np.asarray(targets[task]).reshape(-1)
-        if task != "P_glass":
-            predicted = predicted * task_scales[task] + task_means[task]
-            actual = actual * task_scales[task] + task_means[task]
+        predicted = predicted * task_scales[task] + task_means[task]
+        actual = actual * task_scales[task] + task_means[task]
         observed = np.asarray(masks[task], dtype=bool).reshape(-1)
         table[f"observed_{task}"] = np.where(observed, actual, np.nan)
         table[f"predicted_{task}"] = predicted

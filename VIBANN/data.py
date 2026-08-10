@@ -47,15 +47,6 @@ def dataset_fingerprint(path: str | Path, config: DataConfig) -> dict[str, str]:
 
 def task_columns(config: DataConfig) -> dict[str, str]:
     return {
-        "hardness": config.target_column,
-        "P_glass": config.glass_probability_column,
-        "Tg": config.tg_column,
-        "Tx": config.tx_column,
-        "Tl": config.tl_column,
-        "Delta_Tx": config.delta_tx_column,
-        "Dc": config.critical_diameter_column,
-        "E": config.elastic_modulus_column,
-        "rho": config.density_column,
         "YS": config.yield_strength_column,
         "UTS": config.ultimate_tensile_strength_column,
         "elongation": config.elongation_column,
@@ -495,19 +486,24 @@ def _apply_configured_units(frame: pd.DataFrame, config: DataConfig) -> pd.DataF
     if not config.column_units:
         return frame
     converted = frame.copy()
-    temperature_columns = {config.tg_column, config.tx_column, config.tl_column, config.delta_tx_column,
-                           "T_anneal"}
+    temperature_columns = {"T_anneal"}
+    strength_columns = {
+        config.yield_strength_column,
+        config.ultimate_tensile_strength_column,
+    }
     factors = {
         ("Load", "mn"): 1.0e-3, ("Load", "gf"): 0.00980665, ("Load", "kgf"): 9.80665,
-        ("Dc", "cm"): 10.0, ("Dc", "m"): 1000.0, ("Dc", "um"): 1.0e-3,
-        ("D_cast", "cm"): 10.0, ("D_cast", "m"): 1000.0, ("D_cast", "um"): 1.0e-3,
-        ("E", "mpa"): 1.0e-3, ("E", "pa"): 1.0e-9,
-        ("rho", "kg/m3"): 1.0e-3,
         ("t_anneal", "min"): 60.0, ("t_anneal", "h"): 3600.0,
     }
+    factors.update(
+        {(column, unit): factor for column in strength_columns
+         for unit, factor in (("gpa", 1.0e3), ("ksi", 6.894757), ("kgf/mm2", 9.80665))}
+    )
     canonical = {
-        config.load_column: "n", config.critical_diameter_column: "mm", "D_cast": "mm",
-        config.elastic_modulus_column: "gpa", config.density_column: "g/cm3", "t_anneal": "s",
+        config.load_column: "n", "t_anneal": "s",
+        config.yield_strength_column: "mpa",
+        config.ultimate_tensile_strength_column: "mpa",
+        config.elongation_column: "%",
     }
     for column, unit in config.column_units.items():
         if column not in converted:
@@ -518,10 +514,7 @@ def _apply_configured_units(frame: pd.DataFrame, config: DataConfig) -> pd.DataF
             if normalized in {"k", "kelvin"}:
                 pass
             elif normalized in {"c", "celsius"}:
-                if column == config.delta_tx_column:
-                    pass  # temperature differences have identical K and C magnitudes
-                else:
-                    values = values + 273.15
+                values = values + 273.15
             else:
                 raise ValueError(f"Unsupported temperature unit '{unit}' for '{column}'.")
         elif normalized == canonical.get(column):
@@ -580,10 +573,6 @@ def load_dataset(path: str | Path, config: DataConfig = DataConfig()) -> pd.Data
         if invalid.any() or np.isinf(converted.to_numpy(dtype=np.float64)).any():
             raise ValueError(f"Task column '{column}' must be numeric, finite, or missing.")
         observed_task_count += int(converted.notna().sum())
-        if task == "P_glass":
-            observed = converted.dropna().to_numpy(dtype=np.float64)
-            if np.any((observed < 0) | (observed > 1)):
-                raise ValueError("P_glass labels must lie in [0, 1].")
         if task in {"Tg", "Tx", "Tl", "Dc", "E", "rho", "YS", "UTS"} and np.any(
             converted.dropna() <= 0
         ):
@@ -1027,21 +1016,6 @@ def _prepare_task_arrays(
             raw[task] = pd.to_numeric(frame[column], errors="coerce").to_numpy(dtype=np.float32)
         else:
             raw[task] = np.full(len(frame), np.nan, dtype=np.float32)
-    derived_delta = raw["Tx"] - raw["Tg"]
-    comparable = np.isfinite(raw["Delta_Tx"]) & np.isfinite(derived_delta)
-    inconsistent = comparable & (
-        np.abs(raw["Delta_Tx"] - derived_delta) > config.delta_tx_consistency_tolerance
-    )
-    if inconsistent.any():
-        raise ValueError(
-            f"Delta_Tx differs from Tx-Tg beyond tolerance in {int(inconsistent.sum())} rows."
-        )
-    raw["Delta_Tx"] = np.where(np.isfinite(raw["Delta_Tx"]), raw["Delta_Tx"], derived_delta)
-
-    load = pd.to_numeric(frame[config.load_column], errors="coerce").to_numpy(dtype=np.float32)
-    invalid_hardness = np.isfinite(raw["hardness"]) & ~np.isfinite(load)
-    if invalid_hardness.any():
-        raise ValueError("Every observed hardness label requires an observed indentation load.")
 
     masks = {task: np.isfinite(values).astype(np.float32) for task, values in raw.items()}
     means: dict[str, float] = {}
@@ -1056,8 +1030,6 @@ def _prepare_task_arrays(
             scale = 1.0
         means[task], scales[task] = mean, scale
         scaled[task] = np.where(np.isfinite(raw[task]), (raw[task] - mean) / scale, 0.0).astype(np.float32)
-    scaled["P_glass"] = np.where(np.isfinite(raw["P_glass"]), raw["P_glass"], 0.0).astype(np.float32)
-    means["P_glass"], scales["P_glass"] = 0.0, 1.0
     return raw, scaled, masks, means, scales
 
 
@@ -1069,7 +1041,6 @@ def _label_availability_signature(frame: pd.DataFrame, config: DataConfig) -> np
             present[task] = pd.to_numeric(frame[column], errors="coerce").notna().to_numpy()
         else:
             present[task] = np.zeros(len(frame), dtype=bool)
-    present["Delta_Tx"] |= present["Tg"] & present["Tx"]
     signature = np.zeros(len(frame), dtype=np.int64)
     for bit, task in enumerate(task_columns(config)):
         signature |= present[task].astype(np.int64) << bit
@@ -1205,10 +1176,11 @@ def prepare_data(frame: pd.DataFrame, config: DataConfig = DataConfig()) -> Prep
         alloy_descriptor_mask = np.zeros(len(frame), dtype=np.float32)
         alloy_descriptor_means = np.empty(0, dtype=np.float32)
         alloy_descriptor_scales = np.empty(0, dtype=np.float32)
-    hardness = raw_tasks["hardness"]
-    hardness_scaled = scaled_tasks["hardness"]
-    hardness_mean = task_means["hardness"]
-    hardness_scale = task_scales["hardness"]
+    primary = config.primary_task
+    hardness = raw_tasks[primary]
+    hardness_scaled = scaled_tasks[primary]
+    hardness_mean = task_means[primary]
+    hardness_scale = task_scales[primary]
     weights = _training_family_weights(composition, columns, train, config)
     task_label_counts = {task: int(mask[train].sum()) for task, mask in task_masks.items()}
     active_tasks = tuple(

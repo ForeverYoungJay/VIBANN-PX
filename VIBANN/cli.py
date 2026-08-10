@@ -38,7 +38,13 @@ from .inverse_design import (
     refine_latents,
     sample_candidates,
 )
-from .training import load_ensemble_models, save_ensemble_artifacts, train_ensemble
+from .training import (
+    load_ensemble_models,
+    save_ensemble_artifacts,
+    save_training_artifacts,
+    train_ensemble,
+    train_once,
+)
 from .uncertainty import (
     PredictiveDistribution, calibrate_multitask, calibrate_uncertainty,
     continuous_distribution_from_outputs,
@@ -149,6 +155,19 @@ def _parser() -> argparse.ArgumentParser:
     train.add_argument(
         "--seed", type=int, help="Optional first seed; preserves the configured backend member count."
     )
+    member = subcommands.add_parser(
+        "train-member", help="Train and save one ensemble member without calibration or test evaluation."
+    )
+    member.add_argument("--data", required=True, type=Path)
+    member.add_argument("--output", required=True, type=Path)
+    member.add_argument("--config", required=True, type=Path)
+    member.add_argument("--seed", required=True, type=int)
+    evaluate = subcommands.add_parser(
+        "evaluate-ensemble", help="Calibrate and evaluate an already assembled ensemble."
+    )
+    evaluate.add_argument("--data", required=True, type=Path)
+    evaluate.add_argument("--model", required=True, type=Path)
+    evaluate.add_argument("--config", required=True, type=Path)
     predict = subcommands.add_parser("predict", help="Predict properties for new compositions.")
     predict.add_argument("--data", required=True, type=Path)
     predict.add_argument("--model", required=True, type=Path)
@@ -218,7 +237,7 @@ def _predict_command(args: argparse.Namespace) -> int:
         config.training.seeds[0],
     )
     for task in SUPERVISED_TASKS:
-        if task in {"hardness", primary}:
+        if task == primary:
             continue
         if task not in artifacts.active_tasks:
             table[task] = np.nan
@@ -227,27 +246,23 @@ def _predict_command(args: argparse.Namespace) -> int:
         values = np.mean(member_values, axis=0)
         epistemic_sigma = np.std(member_values, axis=0)
         sigma = epistemic_sigma
-        if task != "P_glass":
-            values = values * artifacts.task_scales[task] + artifacts.task_means[task]
-            epistemic_sigma *= artifacts.task_scales[task]
-            variance_name = f"{task}_log_variance"
-            if all(variance_name in output for output in member_outputs):
-                aleatoric = np.mean([
-                    np.exp(np.clip(np.asarray(output[variance_name]).reshape(-1), -12.0, 12.0))
-                    * artifacts.task_scales[task] ** 2 for output in member_outputs
-                ], axis=0)
-                sigma = np.sqrt(np.maximum(epistemic_sigma ** 2 + aleatoric, 0.0))
-                table[f"{task}_aleatoric_sigma"] = np.sqrt(aleatoric)
-            else:
-                sigma = epistemic_sigma
-            table[f"{task}_epistemic_sigma"] = epistemic_sigma
+        values = values * artifacts.task_scales[task] + artifacts.task_means[task]
+        epistemic_sigma *= artifacts.task_scales[task]
+        variance_name = f"{task}_log_variance"
+        if all(variance_name in output for output in member_outputs):
+            aleatoric = np.mean([
+                np.exp(np.clip(np.asarray(output[variance_name]).reshape(-1), -12.0, 12.0))
+                * artifacts.task_scales[task] ** 2 for output in member_outputs
+            ], axis=0)
+            sigma = np.sqrt(np.maximum(epistemic_sigma ** 2 + aleatoric, 0.0))
+            table[f"{task}_aleatoric_sigma"] = np.sqrt(aleatoric)
+        else:
+            sigma = epistemic_sigma
+        table[f"{task}_epistemic_sigma"] = epistemic_sigma
         table[task] = values
         table[f"{task}_total_sigma"] = sigma
         if saved_multitask is not None and task in saved_multitask.continuous:
             table[f"lower_bound_{task}"] = saved_multitask.continuous[task].lower_bound(values, sigma)
-        if task == "P_glass" and saved_multitask is not None and saved_multitask.probability:
-            table["P_glass_calibrated"] = saved_multitask.probability.transform(values)
-            table["P_glass_lower_bound"] = saved_multitask.probability.lower_bound(values)
     for index, column in enumerate(artifacts.composition_columns):
         table[column] = composition[:, index]
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -590,31 +605,56 @@ def main(argv: list[str] | None = None) -> int:
             f"{config.data.minimum_task_labels} training labels."
         )
 
-    if args.seed is not None:
-        seeds = tuple(range(args.seed, args.seed + len(config.training.seeds)))
-        config = replace(config, training=replace(config.training, seeds=seeds))
+    if args.command == "train-member":
+        member_config = replace(
+            config,
+            training=replace(config.training, seeds=(args.seed,)),
+            uncertainty=replace(config.uncertainty, backend="mc_dropout"),
+        )
+        member_result = train_once(data, member_config, args.seed)
+        output = save_training_artifacts(member_result, data, member_config, args.output)
+        (output / "data_fingerprint.json").write_text(
+            json.dumps(dataset_fingerprint(args.data, config.data), indent=2), encoding="utf-8"
+        )
+        print(json.dumps({
+            "seed": args.seed,
+            "best_epoch": member_result.best_epoch,
+            "output": str(output),
+        }, indent=2))
+        return 0
+
+    if args.command == "evaluate-ensemble":
+        output = args.model
+        models = load_ensemble_models(output)
+        _verify_saved_split(output, data, dataset_fingerprint(args.data, config.data))
+    else:
+        if args.seed is not None:
+            seeds = tuple(range(args.seed, args.seed + len(config.training.seeds)))
+            config = replace(config, training=replace(config.training, seeds=seeds))
+        result = train_ensemble(data, config)
+        output = save_ensemble_artifacts(result, data, config, args.output)
+        models = result.models
+        # Recorded so inverse design can prove it is reusing the same rows, the same
+        # split and the same scalers rather than silently recalibrating.
+        (output / "data_fingerprint.json").write_text(
+            json.dumps(dataset_fingerprint(args.data, config.data), indent=2), encoding="utf-8"
+        )
+
     seed = config.training.seeds[0]
-    result = train_ensemble(data, config)
-    output = save_ensemble_artifacts(result, data, config, args.output)
-    # Recorded so inverse design can prove it is reusing the same rows, the same
-    # split and the same scalers rather than silently recalibrating.
-    (output / "data_fingerprint.json").write_text(
-        json.dumps(dataset_fingerprint(args.data, config.data), indent=2), encoding="utf-8"
-    )
     primary = config.data.primary_task
     _require_primary_partitions(data, primary)
     calibration, _ = calibrate_uncertainty(
-        result.models, data.calibration, primary, data.task_means[primary],
+        models, data.calibration, primary, data.task_means[primary],
         data.task_scales[primary], config.uncertainty, seed
     )
-    multitask_calibration = calibrate_multitask(result.models, data, config.uncertainty, seed)
+    multitask_calibration = calibrate_multitask(models, data, config.uncertainty, seed)
     calibration_without_largest = None
     multitask_calibration_without_largest = None
     calibration_keep = data.calibration.group != largest_group_id
     if calibration_keep.sum() < len(calibration_keep):
         if int((data.calibration.task_masks[primary].astype(bool) & calibration_keep).sum()) >= 2:
             calibration_without_largest, _ = calibrate_uncertainty(
-                result.models,
+                models,
                 data.calibration,
                 primary,
                 data.task_means[primary],
@@ -624,14 +664,14 @@ def main(argv: list[str] | None = None) -> int:
                 calibration_mask=calibration_keep,
             )
         multitask_calibration_without_largest = calibrate_multitask(
-            result.models,
+            models,
             data,
             config.uncertainty,
             seed,
             calibration_mask=calibration_keep,
         )
     distribution = predict_partition(
-        result.models, data.test, primary, data.task_means[primary],
+        models, data.test, primary, data.task_means[primary],
         data.task_scales[primary], config.uncertainty, seed
     )
     observed = data.test.task_masks[primary].astype(bool) & data.test.protocol_target.astype(bool)
@@ -698,7 +738,7 @@ def main(argv: list[str] | None = None) -> int:
         "primary_calibration_n": calibration.sample_count,
         "primary_calibration_unit": calibration.unit,
         "primary_calibration_units": calibration.unit_count,
-        "decoder_relaxation_gap": _decoder_relaxation_gap(result.models[0], data),
+        "decoder_relaxation_gap": _decoder_relaxation_gap(models[0], data),
         "primary_point_estimator": (
             "tail_aware_gate_between_q50_and_upper_quantile"
             if config.model.primary_uncertainty_mode == "cqr"
@@ -716,15 +756,15 @@ def main(argv: list[str] | None = None) -> int:
         ),
         "uncertainty_kind": distribution.uncertainty_kind,
         "uncertainty_backend": config.uncertainty.backend,
-        "trained_member_count": len(result.models),
+        "trained_member_count": len(models),
         "stochastic_evaluation_passes": (
             config.uncertainty.evaluation_passes
             if config.uncertainty.backend == "mc_dropout"
             else 1
         ),
-        "parameters_per_member": int(result.models[0].count_params()),
+        "parameters_per_member": int(models[0].count_params()),
         "trainable_parameters_per_member": int(sum(
-            np.prod(variable.shape) for variable in result.models[0].trainable_weights
+            np.prod(variable.shape) for variable in models[0].trainable_weights
         )),
         "composition_encoder": config.model.composition_encoder,
         "physical_edge_bias_enabled": config.model.use_physical_edge_bias,
@@ -745,7 +785,7 @@ def main(argv: list[str] | None = None) -> int:
         output / f"test_{primary}_predictions.csv", index=False
     )
     member_predictions = predict_output_samples(
-        result.models,
+        models,
         partition_model_inputs(data.test),
         config.uncertainty.evaluation_passes,
         seed + 100_000,
@@ -837,19 +877,10 @@ def main(argv: list[str] | None = None) -> int:
             [np.asarray(prediction[task], dtype=np.float32) for prediction in member_predictions], axis=0
         )
         for task in SUPERVISED_TASKS
-        if task != "hardness"
     }
     for task in multitask_predictions:
         if task not in data.active_tasks:
             multitask_predictions[task] = np.full_like(multitask_predictions[task], np.nan)
-    if (
-        multitask_calibration.probability is not None
-        and multitask_calibration.probability.status == "available"
-        and "P_glass" in data.active_tasks
-    ):
-        multitask_predictions["P_glass"] = multitask_calibration.probability.transform(
-            multitask_predictions["P_glass"]
-        ).reshape(-1, 1)
     test_masks = {
         task: mask * data.test.protocol_target.astype(np.float32)
         for task, mask in data.test.task_masks.items()

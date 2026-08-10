@@ -15,6 +15,7 @@ from VIBANN.model import (
     make_context_encoder,
     make_decoder,
     make_pair_attention_extractor,
+    set_design_element_range,
     set_mc_dropout,
     set_yield_gradient_block,
 )
@@ -23,10 +24,7 @@ PRIMARY = "YS"
 
 
 def _task_stats():
-    names = (
-        "hardness", "P_glass", "Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho",
-        "YS", "UTS", "elongation",
-    )
+    names = ("YS", "UTS", "elongation")
     means = {name: 0.0 for name in names}
     scales = {name: 1.0 for name in names}
     means["YS"], scales["YS"] = 600.0, 300.0
@@ -167,10 +165,7 @@ def test_model_contract_and_simplex_decoder():
     output = model(inputs, training=False)
     assert output[PRIMARY].shape == (3, 1)
     assert output["composition"].shape == (3, 6)
-    expected = {
-        "hardness", "P_glass", "Tg", "Tx", "Tl", "Delta_Tx", "Dc", "E", "rho",
-        "YS", "UTS", "elongation", "composition",
-    }
+    expected = {"YS", "UTS", "elongation", "composition"}
     expected |= {
         f"{PRIMARY}_q{int(round(100 * q)):02d}" for q in config.primary_quantiles
     }
@@ -359,6 +354,54 @@ def test_static_primary_prediction_ignores_the_legacy_load_input():
     inputs["load_raw"][:, 0] = [0.5, 2.0]
     prediction = model(inputs, training=False)[PRIMARY].numpy()
     assert np.allclose(prediction[0], prediction[1], atol=1.0e-6)
+
+
+def test_quantile_loss_averages_instead_of_scaling_with_head_count():
+    """Summing pinball terms would rescale the objective with the grid size.
+
+    A five-head and a seven-head model would then be trained against different
+    effective weights, so their losses and ablations could not be compared.
+    """
+    means, scales = _task_stats()
+    losses = {}
+    for quantiles in ((0.05, 0.10, 0.50, 0.90, 0.95), (0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95)):
+        tf.keras.utils.set_random_seed(3)
+        model = _build(_config(dropout_rate=0.0, primary_quantiles=quantiles))
+        model._primary_task = PRIMARY
+        model._primary_quantiles = quantiles
+        model._primary_uncertainty_mode = "cqr"
+        model._quantile_loss_weight = 1.0
+        inputs = _inputs(batch=4)
+        predictions = model(inputs, training=False)
+        # Constant, non-zero residual so every pinball term is identical.
+        targets = {PRIMARY: np.zeros((4, 1), dtype=np.float32) + 2.0}
+        losses[len(quantiles)] = float(
+            model.compute_loss(x=inputs, y=targets, y_pred=predictions, training=False)
+        )
+    assert losses[5] == pytest.approx(losses[7], rel=0.35)
+
+
+def test_design_element_range_narrows_generation_without_retraining():
+    config = _config(dropout_rate=0.0, decoder_min_elements=2, decoder_max_elements=6)
+    model = _build(config)
+    decoder = make_decoder(model)
+    latent = tf.random.stateless_normal((16, 4), seed=(11, 13))
+
+    trained = np.count_nonzero(decoder(latent, training=False).numpy() > 1.0e-8, axis=1)
+    assert trained.min() >= 2 and trained.max() <= 6
+
+    assert set_design_element_range(decoder, 2, 3) == 1
+    narrowed = np.count_nonzero(decoder(latent, training=False).numpy() > 1.0e-8, axis=1)
+    assert narrowed.min() >= 2 and narrowed.max() <= 3
+
+    # Restoring must return the full reconstruction capability.
+    set_design_element_range(decoder, None, None)
+    restored = np.count_nonzero(decoder(latent, training=False).numpy() > 1.0e-8, axis=1)
+    assert np.array_equal(restored, trained)
+
+    # The design range can only narrow, never widen, the trained support.
+    with pytest.raises(ValueError, match="trained reconstruction range"):
+        set_design_element_range(decoder, 2, 7)
 
 
 def test_sparse_decoder_support_cardinality_is_variable():

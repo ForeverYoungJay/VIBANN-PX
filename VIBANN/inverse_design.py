@@ -13,7 +13,13 @@ from tensorflow import keras
 
 from .config import DesignConfig, SUPERVISED_TASKS, UncertaintyConfig
 from .data import PreparedData, composition_model_inputs, make_design_global_state, partition_model_inputs
-from .model import make_decoder, make_latent_encoder, set_mc_dropout, set_yield_gradient_block
+from .model import (
+    make_decoder,
+    make_latent_encoder,
+    set_design_element_range,
+    set_mc_dropout,
+    set_yield_gradient_block,
+)
 from .uncertainty import (
     MultitaskCalibration, PredictiveDistribution, UncertaintyCalibration, ensemble_predict, mc_predict,
     predict_output_samples,
@@ -72,6 +78,23 @@ def robust_column_name(task: str, direction: str) -> str:
     return f"{'lower' if direction == 'maximize' else 'upper'}_bound_{task}"
 
 
+def design_robust_columns(design: DesignConfig) -> dict[str, str]:
+    """Robust column for every task the design stage reads.
+
+    A task can enter as an objective, as a floor in ``minimum_constraints``, or
+    as both. A constraint-only task still needs a conservative bound, and a
+    floor is satisfied conservatively by the lower bound, so it is treated as a
+    maximize-direction quantity even though it carries no objective weight.
+    """
+    columns = {
+        name: robust_column_name(name, direction)
+        for name, direction in design.objective_directions.items()
+    }
+    for name in design.minimum_constraints:
+        columns.setdefault(name, robust_column_name(name, "maximize"))
+    return columns
+
+
 def rank_multiobjective_table(
     table: pd.DataFrame,
     design: DesignConfig,
@@ -79,10 +102,7 @@ def rank_multiobjective_table(
 ) -> pd.DataFrame:
     """Attach robust utilities, feasibility and the nondominated Pareto front."""
     ranked = table.copy()
-    robust_columns = {
-        name: robust_column_name(name, direction)
-        for name, direction in design.objective_directions.items()
-    }
+    robust_columns = design_robust_columns(design)
     objectives = [name for name, weight in design.objective_weights.items() if weight > 0.0]
     missing = [name for name in objectives if robust_columns.get(name) not in ranked]
     if missing and design.require_calibrated_objectives:
@@ -352,6 +372,12 @@ def build_design_space(
     set_mc_dropout(representative, False)
     encoder = make_latent_encoder(representative)
     decoder = make_decoder(representative)
+    # Generation is narrowed to the configured design range. The decoder keeps
+    # its wider trained reconstruction range, which is what lets it represent
+    # the widest alloys in the data; only candidate cardinality is restricted.
+    set_design_element_range(
+        decoder, config.design_min_elements, config.design_max_elements
+    )
     global_numeric, global_categorical = _design_global_state(
         data, config, data.train.composition.shape[0]
     )
@@ -476,8 +502,12 @@ def sample_candidates(
         raise RuntimeError("Decoder did not produce simplex-constrained compositions.")
     proposal_total = int(composition.shape[0])
     decoder_layer = space.decoder.get_layer("composition")
-    minimum_elements = int(getattr(decoder_layer, "min_elements", 1))
-    maximum_elements = int(getattr(decoder_layer, "max_elements", data.n_elements))
+    # Validity is judged against the design range that generation actually used,
+    # not against the wider range the decoder was trained to reconstruct.
+    minimum_elements = int(getattr(decoder_layer, "active_min_elements", 1))
+    maximum_elements = int(
+        getattr(decoder_layer, "active_max_elements", data.n_elements)
+    )
     active_counts = np.count_nonzero(composition > 1.0e-8, axis=1)
     valid = (
         (composition >= -1.0e-8).all(axis=1)
@@ -540,7 +570,7 @@ def sample_candidates(
         design.seed + 200_000,
     )
     for task in SUPERVISED_TASKS:
-        if task in {"hardness", primary}:
+        if task == primary:
             continue
         if task not in data.active_tasks:
             table[task] = np.nan
@@ -551,20 +581,19 @@ def sample_candidates(
         values = np.mean(member_values, axis=0)
         epistemic_sigma = np.std(member_values, axis=0)
         sigma = epistemic_sigma
-        if task != "P_glass":
-            values = values * data.task_scales[task] + data.task_means[task]
-            epistemic_sigma = epistemic_sigma * data.task_scales[task]
-            variance_name = f"{task}_log_variance"
-            if all(variance_name in outputs for outputs in member_outputs):
-                aleatoric_variance = np.mean([
-                    np.exp(np.clip(np.asarray(outputs[variance_name]).reshape(-1), -12.0, 12.0))
-                    * data.task_scales[task] ** 2 for outputs in member_outputs
-                ], axis=0)
-                sigma = np.sqrt(np.maximum(epistemic_sigma ** 2 + aleatoric_variance, 0.0))
-                table[f"{task}_aleatoric_sigma"] = np.sqrt(aleatoric_variance)
-            else:
-                sigma = epistemic_sigma
-            table[f"{task}_epistemic_sigma"] = epistemic_sigma
+        values = values * data.task_scales[task] + data.task_means[task]
+        epistemic_sigma = epistemic_sigma * data.task_scales[task]
+        variance_name = f"{task}_log_variance"
+        if all(variance_name in outputs for outputs in member_outputs):
+            aleatoric_variance = np.mean([
+                np.exp(np.clip(np.asarray(outputs[variance_name]).reshape(-1), -12.0, 12.0))
+                * data.task_scales[task] ** 2 for outputs in member_outputs
+            ], axis=0)
+            sigma = np.sqrt(np.maximum(epistemic_sigma ** 2 + aleatoric_variance, 0.0))
+            table[f"{task}_aleatoric_sigma"] = np.sqrt(aleatoric_variance)
+        else:
+            sigma = epistemic_sigma
+        table[f"{task}_epistemic_sigma"] = epistemic_sigma
         table[task] = values
         table[f"{task}_total_sigma"] = sigma
         if task in {"UTS", "elongation"} and multitask_calibration is not None:
@@ -572,33 +601,31 @@ def sample_candidates(
             if task_calibration is not None:
                 table[f"lower_bound_{task}"] = task_calibration.lower_bound(values, sigma)
                 table[f"upper_bound_{task}"] = task_calibration.upper_bound(values, sigma)
-        if task == "P_glass" and multitask_calibration is not None and multitask_calibration.probability:
-            probability_calibration = multitask_calibration.probability
-            table["P_glass_calibrated"] = probability_calibration.transform(values)
-            table["P_glass_lower_bound"] = probability_calibration.lower_bound(values)
 
-    robust_columns: dict[str, str] = {
-        name: robust_column_name(name, direction)
-        for name, direction in design.objective_directions.items()
-    }
+    robust_columns = design_robust_columns(design)
     objective_names = [name for name, weight in design.objective_weights.items() if weight > 0.0]
+    # A constraint is as load-bearing as an objective: an uncalibrated floor
+    # would silently admit infeasible candidates, so both are gated together.
+    required_names = sorted(set(objective_names).union(design.minimum_constraints))
     unavailable: list[str] = []
-    if primary in objective_names and calibration.status != "available":
+    if primary in required_names and calibration.status != "available":
         unavailable.append(primary)
     if multitask_calibration is not None:
         for name in ("UTS", "elongation"):
             item = multitask_calibration.continuous.get(name)
-            if name in objective_names and (item is None or item.status != "available"):
+            if name in required_names and (item is None or item.status != "available"):
                 unavailable.append(name)
     if unavailable and design.require_calibrated_objectives:
-        message = "Calibration sample-size gate rejected design objectives: " + ", ".join(
-            sorted(set(unavailable))
+        message = (
+            "Calibration sample-size gate rejected design objectives/constraints: "
+            + ", ".join(sorted(set(unavailable)))
         )
         raise ValueError(message)
-    missing_objectives = [name for name in objective_names if robust_columns.get(name) not in table]
+    missing_objectives = [name for name in required_names if robust_columns.get(name) not in table]
     if missing_objectives and design.require_calibrated_objectives:
         raise ValueError(
-            "Calibrated robust values are unavailable for design objectives: " + ", ".join(missing_objectives)
+            "Calibrated robust values are unavailable for design objectives/constraints: "
+            + ", ".join(missing_objectives)
         )
     table = rank_multiobjective_table(table, design, accepted)
     for column_index, column in enumerate(data.composition_columns):
@@ -949,7 +976,7 @@ def evaluate_compositions(
         design.seed + 950_000,
     )
     for task in SUPERVISED_TASKS:
-        if task in {"hardness", primary}:
+        if task == primary:
             continue
         if task not in data.active_tasks:
             table[task] = np.nan
@@ -958,29 +985,25 @@ def evaluate_compositions(
         values = np.mean(member_values, axis=0)
         epistemic_sigma = np.std(member_values, axis=0)
         sigma = epistemic_sigma
-        if task != "P_glass":
-            values = values * data.task_scales[task] + data.task_means[task]
-            epistemic_sigma *= data.task_scales[task]
-            variance_name = f"{task}_log_variance"
-            if all(variance_name in item for item in outputs):
-                aleatoric = np.mean([
-                    np.exp(np.clip(np.asarray(item[variance_name]).reshape(-1), -12.0, 12.0))
-                    * data.task_scales[task] ** 2 for item in outputs
-                ], axis=0)
-                sigma = np.sqrt(np.maximum(epistemic_sigma ** 2 + aleatoric, 0.0))
-                table[f"{task}_aleatoric_sigma"] = np.sqrt(aleatoric)
-            else:
-                sigma = epistemic_sigma
-            table[f"{task}_epistemic_sigma"] = epistemic_sigma
+        values = values * data.task_scales[task] + data.task_means[task]
+        epistemic_sigma *= data.task_scales[task]
+        variance_name = f"{task}_log_variance"
+        if all(variance_name in item for item in outputs):
+            aleatoric = np.mean([
+                np.exp(np.clip(np.asarray(item[variance_name]).reshape(-1), -12.0, 12.0))
+                * data.task_scales[task] ** 2 for item in outputs
+            ], axis=0)
+            sigma = np.sqrt(np.maximum(epistemic_sigma ** 2 + aleatoric, 0.0))
+            table[f"{task}_aleatoric_sigma"] = np.sqrt(aleatoric)
+        else:
+            sigma = epistemic_sigma
+        table[f"{task}_epistemic_sigma"] = epistemic_sigma
         table[task] = values
         table[f"{task}_total_sigma"] = sigma
         if multitask_calibration is not None and task in multitask_calibration.continuous:
             task_calibration = multitask_calibration.continuous[task]
             table[f"lower_bound_{task}"] = task_calibration.lower_bound(values, sigma)
             table[f"upper_bound_{task}"] = task_calibration.upper_bound(values, sigma)
-        if task == "P_glass" and multitask_calibration is not None and multitask_calibration.probability:
-            table["P_glass_calibrated"] = multitask_calibration.probability.transform(values)
-            table["P_glass_lower_bound"] = multitask_calibration.probability.lower_bound(values)
     for index, column in enumerate(data.composition_columns):
         table[column] = composition[:, index]
     return table, distribution

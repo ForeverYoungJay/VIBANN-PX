@@ -1,0 +1,45 @@
+{
+  "base_config": "configs/new_hea_dataset.json",
+  "base_override": {
+    "training": {
+      "alloy_descriptor_loss_weight": 0.0
+    }
+  },
+  "experiments": {
+    "direct_mean_mse": {
+      "model": {
+        "primary_point_estimator": "direct_mean"
+      },
+      "training": {
+        "use_tail_aware_primary_loss": false
+      }
+    },
+    "direct_mean_tail_aware": {
+      "model": {
+        "primary_point_estimator": "direct_mean"
+      }
+    },
+    "phase_oracle_quantile_gate": {
+      "data": {
+        "process_categorical_columns": [
+          "process_route",
+          "phase"
+        ]
+      }
+    },
+    "phase_oracle_direct_mean": {
+      "data": {
+        "process_categorical_columns": [
+          "process_route",
+          "phase"
+        ]
+      },
+      "model": {
+        "primary_point_estimator": "direct_mean"
+      },
+      "training": {
+        "use_tail_aware_primary_loss": false
+      }
+    }
+  }
+}

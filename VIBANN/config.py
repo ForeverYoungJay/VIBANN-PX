@@ -157,8 +157,14 @@ class ModelConfig:
     chemical_target_kl_per_dim: float = 0.15
     context_target_kl_per_dim: float = 0.10
     beta_adjustment_factor: float = 1.05
+    beta_minimum: float = 1.0e-6
+    beta_maximum: float = 1.0e2
     primary_uncertainty_mode: str = "cqr"
     primary_quantiles: tuple[float, ...] = (0.05, 0.10, 0.50, 0.90, 0.95)
+    # ``quantile_gate`` preserves the historical bounded q50--q95 point
+    # estimate. ``direct_mean`` gives RMSE/R2 an independently trained mean
+    # head while retaining the quantile heads for CQR uncertainty.
+    primary_point_estimator: str = "quantile_gate"
     primary_point_upper_quantile: float = 0.95
     continuous_aleatoric_tasks: tuple[str, ...] = ("UTS", "elongation")
     disentangle_weight: float = 0.0
@@ -284,7 +290,8 @@ class ExperimentConfig:
         if self.data.primary_task != "YS":
             errors.append("data.primary_task must be YS for the current HEA strength model")
         split_protocols = {
-            "composition_source", "leave_family_out", "leave_base_element_out",
+            "composition_source", "composition_group", "bajpai_kmeans_stratified",
+            "leave_family_out", "leave_base_element_out",
             "leave_process_out", "temporal",
         }
         if self.data.split_protocol not in split_protocols:
@@ -367,6 +374,24 @@ class ExperimentConfig:
             errors.append("model.token_gate_balance_weight must be non-negative")
         if not isinstance(self.model.use_vib, bool) or not isinstance(self.model.factorized_latent, bool):
             errors.append("model.use_vib and model.factorized_latent must be boolean")
+        if self.model.beta_adjustment_factor <= 1.0:
+            errors.append("model.beta_adjustment_factor must exceed 1")
+        if not 0.0 < self.model.beta_minimum <= self.model.beta_maximum:
+            errors.append("model beta limits must satisfy 0 < beta_minimum <= beta_maximum")
+        if not (
+            self.model.beta_minimum
+            <= self.model.chemical_beta_initial
+            <= self.model.beta_maximum
+            and self.model.beta_minimum
+            <= self.model.context_beta_initial
+            <= self.model.beta_maximum
+        ):
+            errors.append("initial beta values must lie within the configured beta limits")
+        if (
+            self.model.chemical_target_kl_per_dim <= 0.0
+            or self.model.context_target_kl_per_dim <= 0.0
+        ):
+            errors.append("target KL values must be positive")
         if self.model.decoder_type not in {"sparse_simplex", "softmax"}:
             errors.append("model.decoder_type must be sparse_simplex or softmax")
         if self.model.token_dim % self.model.transformer_heads != 0:
@@ -397,8 +422,10 @@ class ExperimentConfig:
             errors.append("model.decoder_presence_threshold must be in (0, 1)")
         if self.model.decoder_gumbel_temperature <= 0.0:
             errors.append("model.decoder_gumbel_temperature must be positive")
-        if self.model.primary_uncertainty_mode not in {"gaussian_nll", "cqr"}:
-            errors.append("model.primary_uncertainty_mode must be gaussian_nll or cqr")
+        if self.model.primary_uncertainty_mode not in {"point_mse", "gaussian_nll", "cqr"}:
+            errors.append(
+                "model.primary_uncertainty_mode must be point_mse, gaussian_nll, or cqr"
+            )
         quantiles = self.model.primary_quantiles
         if tuple(sorted(set(quantiles))) != quantiles or 0.50 not in quantiles:
             errors.append("model.primary_quantiles must be unique, sorted, and contain 0.50")
@@ -446,6 +473,10 @@ class ExperimentConfig:
         if not 0.0 < self.uncertainty.alpha < 1.0:
             errors.append("uncertainty.alpha must be in (0, 1)")
         if self.model.primary_uncertainty_mode == "cqr":
+            if self.model.primary_point_estimator not in {"quantile_gate", "direct_mean"}:
+                errors.append(
+                    "model.primary_point_estimator must be quantile_gate or direct_mean"
+                )
             required = (self.uncertainty.alpha / 2.0, 1.0 - self.uncertainty.alpha / 2.0)
             if point_upper <= 0.50 or not any(
                 abs(point_upper - value) < 1.0e-8 for value in quantiles

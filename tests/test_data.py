@@ -42,6 +42,34 @@ def test_group_split_has_no_composition_leakage():
             assert np.intersect1d(first.group, second.group).size == 0
 
 
+def test_composition_group_ignores_source_connections_but_keeps_compositions_closed():
+    frame = _synthetic_frame()
+    frame["source_id"] = "shared_source"
+    data = prepare_data(
+        frame,
+        DataConfig(split_protocol="composition_group", split_candidates=8),
+    )
+    partitions = [data.train, data.validation, data.calibration, data.test]
+    for i, first in enumerate(partitions):
+        for second in partitions[i + 1:]:
+            assert np.intersect1d(first.group, second.group).size == 0
+
+
+def test_bajpai_split_is_row_stratified_and_deliberately_allows_composition_overlap():
+    data = prepare_data(
+        _synthetic_frame(),
+        DataConfig(split_protocol="bajpai_kmeans_stratified", split_candidates=8),
+    )
+    assert len(data.test.row_index) == 32
+    train_compositions = {tuple(row) for row in np.round(data.train.composition, 6)}
+    other_compositions = {
+        tuple(row)
+        for partition in (data.validation, data.calibration, data.test)
+        for row in np.round(partition.composition, 6)
+    }
+    assert train_compositions & other_compositions
+
+
 def test_scalers_are_fit_on_training_only():
     config = DataConfig(split_candidates=16)
     data = prepare_data(_synthetic_frame(), config)

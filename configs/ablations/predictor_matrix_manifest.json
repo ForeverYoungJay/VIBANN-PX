@@ -1,0 +1,66 @@
+{
+  "base_config": "configs/new_hea_dataset.json",
+  "base_override": {
+    "training": {
+      "use_tail_aware_primary_loss": false
+    }
+  },
+  "experiments": {
+    "strict_a_mlp_mse": {
+      "model": {"composition_encoder": "composition_mlp", "use_vib": false, "primary_uncertainty_mode": "point_mse"},
+      "training": {"alloy_descriptor_loss_weight": 0.0, "task_loss_weights": {"YS": 1.0, "UTS": 0.0, "elongation": 0.0, "composition": 0.0}}
+    },
+    "strict_b_transformer_mse": {
+      "model": {"use_vib": false, "primary_uncertainty_mode": "point_mse"},
+      "training": {"alloy_descriptor_loss_weight": 0.0, "task_loss_weights": {"YS": 1.0, "UTS": 0.0, "elongation": 0.0, "composition": 0.0}}
+    },
+    "strict_c_parallel_cqr": {
+      "model": {"use_vib": false, "primary_uncertainty_mode": "cqr", "primary_point_estimator": "direct_mean"},
+      "training": {"alloy_descriptor_loss_weight": 0.0, "task_loss_weights": {"YS": 1.0, "UTS": 0.0, "elongation": 0.0, "composition": 0.0}}
+    },
+    "strict_d1_decoder": {
+      "model": {"use_vib": false, "primary_uncertainty_mode": "cqr", "primary_point_estimator": "direct_mean"},
+      "training": {"alloy_descriptor_loss_weight": 0.0, "task_loss_weights": {"YS": 1.0, "UTS": 0.0, "elongation": 0.0, "composition": 0.5}}
+    },
+    "strict_d2_vib": {
+      "model": {"use_vib": true, "primary_uncertainty_mode": "cqr", "primary_point_estimator": "direct_mean"},
+      "training": {"alloy_descriptor_loss_weight": 0.0, "task_loss_weights": {"YS": 1.0, "UTS": 0.0, "elongation": 0.0, "composition": 0.5}}
+    },
+    "strict_d3_multitask": {
+      "model": {"use_vib": true, "primary_uncertainty_mode": "cqr", "primary_point_estimator": "direct_mean"},
+      "training": {"alloy_descriptor_loss_weight": 0.25, "task_loss_weights": {"YS": 1.0, "UTS": 0.5, "elongation": 0.5, "composition": 0.5}}
+    },
+    "strict_full_gate": {"training": {"use_tail_aware_primary_loss": true}},
+    "group_a_mlp_mse": {
+      "data": {"split_protocol": "composition_group"},
+      "model": {"composition_encoder": "composition_mlp", "use_vib": false, "primary_uncertainty_mode": "point_mse"},
+      "training": {"alloy_descriptor_loss_weight": 0.0, "task_loss_weights": {"YS": 1.0, "UTS": 0.0, "elongation": 0.0, "composition": 0.0}}
+    },
+    "group_b_transformer_mse": {
+      "data": {"split_protocol": "composition_group"},
+      "model": {"use_vib": false, "primary_uncertainty_mode": "point_mse"},
+      "training": {"alloy_descriptor_loss_weight": 0.0, "task_loss_weights": {"YS": 1.0, "UTS": 0.0, "elongation": 0.0, "composition": 0.0}}
+    },
+    "group_full_gate": {
+      "data": {"split_protocol": "composition_group"},
+      "training": {"use_tail_aware_primary_loss": true}
+    },
+    "bajpai_a_mlp_mse": {
+      "data": {"split_protocol": "bajpai_kmeans_stratified"},
+      "model": {"composition_encoder": "composition_mlp", "use_vib": false, "primary_uncertainty_mode": "point_mse"},
+      "training": {"alloy_descriptor_loss_weight": 0.0, "task_loss_weights": {"YS": 1.0, "UTS": 0.0, "elongation": 0.0, "composition": 0.0}},
+      "uncertainty": {"conformal_unit": "row"}
+    },
+    "bajpai_b_transformer_mse": {
+      "data": {"split_protocol": "bajpai_kmeans_stratified"},
+      "model": {"use_vib": false, "primary_uncertainty_mode": "point_mse"},
+      "training": {"alloy_descriptor_loss_weight": 0.0, "task_loss_weights": {"YS": 1.0, "UTS": 0.0, "elongation": 0.0, "composition": 0.0}},
+      "uncertainty": {"conformal_unit": "row"}
+    },
+    "bajpai_full_gate": {
+      "data": {"split_protocol": "bajpai_kmeans_stratified"},
+      "training": {"use_tail_aware_primary_loss": true},
+      "uncertainty": {"conformal_unit": "row"}
+    }
+  }
+}

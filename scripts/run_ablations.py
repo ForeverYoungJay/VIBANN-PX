@@ -34,6 +34,7 @@ def main() -> int:
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
     base_path = Path(manifest["base_config"])
     base = json.loads(base_path.read_text(encoding="utf-8"))
+    base = _merge(base, manifest.get("base_override", {}))
     selected = set(args.only)
     unknown = selected.difference(manifest["experiments"])
     if unknown:

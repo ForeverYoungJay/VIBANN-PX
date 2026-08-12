@@ -249,7 +249,10 @@ def train_once(data: PreparedData, config: ExperimentConfig, seed: int) -> Train
             alpha=config.training.primary_tail_alpha,
             tail_loss_weight=config.training.primary_tail_loss_weight,
         )
-    elif config.model.primary_uncertainty_mode == "cqr":
+    elif (
+        config.model.primary_uncertainty_mode == "cqr"
+        and config.model.primary_point_estimator == "quantile_gate"
+    ):
         primary_loss = keras.losses.MeanAbsoluteError()
     else:
         primary_loss = keras.losses.MeanSquaredError()
@@ -284,6 +287,8 @@ def train_once(data: PreparedData, config: ExperimentConfig, seed: int) -> Train
             trace_name="chemical" if config.model.factorized_latent else "single",
             target=config.model.chemical_target_kl_per_dim,
             factor=config.model.beta_adjustment_factor,
+            minimum=config.model.beta_minimum,
+            maximum=config.model.beta_maximum,
         ))
         if config.model.factorized_latent:
             beta_controllers.append(BetaController(
@@ -291,6 +296,8 @@ def train_once(data: PreparedData, config: ExperimentConfig, seed: int) -> Train
                 trace_name="context",
                 target=config.model.context_target_kl_per_dim,
                 factor=config.model.beta_adjustment_factor,
+                minimum=config.model.beta_minimum,
+                maximum=config.model.beta_maximum,
             ))
     early_stopping = keras.callbacks.EarlyStopping(
         monitor="val_loss",

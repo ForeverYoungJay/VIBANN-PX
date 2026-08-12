@@ -53,6 +53,21 @@ def test_beta_controller_uses_epoch_mean_not_last_batch():
     assert np.isclose(controller.beta_trace[-1], 0.5)
 
 
+def test_beta_controller_clamps_updates_to_configured_bounds():
+    inputs = tf.keras.Input((3,))
+    layer = VIBLayer(2, beta_initial=0.4, name="vib_bounded")
+    model = tf.keras.Model(inputs, layer(inputs))
+    controller = BetaController(
+        "vib_bounded", "test", target=0.5, factor=2.0, minimum=0.1, maximum=0.5
+    )
+    controller.set_model(model)
+    controller.on_epoch_begin(0)
+    layer.kl_per_dim.assign(1.0)
+    controller.on_train_batch_end(0)
+    controller.on_epoch_end(0)
+    assert np.isclose(controller.beta_trace[-1], 0.5)
+
+
 def test_heteroscedastic_multitask_model_runs_one_training_step():
     tasks = ("YS", "UTS", "elongation")
     means = {task: 0.0 for task in tasks}

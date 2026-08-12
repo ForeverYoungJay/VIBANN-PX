@@ -549,8 +549,12 @@ def main(argv: list[str] | None = None) -> int:
         # construction and report empirical coverage only.
         "conformal_guarantee": (
             f"empirical_marginal_coverage_over_{config.uncertainty.conformal_unit}_units"
-            if data.split_protocol == "composition_source"
-            else "empirical_ood_only_nonexchangeable"
+            if data.split_protocol in {"composition_source", "composition_group"}
+            else (
+                "diagnostic_row_split_empirical_marginal_coverage"
+                if data.split_protocol == "bajpai_kmeans_stratified"
+                else "empirical_ood_only_nonexchangeable"
+            )
         ),
         "train": len(data.train.row_index),
         "validation": len(data.validation.row_index),
@@ -722,8 +726,12 @@ def main(argv: list[str] | None = None) -> int:
         # construction and report empirical coverage only.
         "conformal_guarantee": (
             f"empirical_marginal_coverage_over_{config.uncertainty.conformal_unit}_units"
-            if data.split_protocol == "composition_source"
-            else "empirical_ood_only_nonexchangeable"
+            if data.split_protocol in {"composition_source", "composition_group"}
+            else (
+                "diagnostic_row_split_empirical_marginal_coverage"
+                if data.split_protocol == "bajpai_kmeans_stratified"
+                else "empirical_ood_only_nonexchangeable"
+            )
         ),
         "primary_task": primary,
         "evaluation_bin_source": "training_labels_in_physical_units",
@@ -738,9 +746,23 @@ def main(argv: list[str] | None = None) -> int:
         "primary_calibration_n": calibration.sample_count,
         "primary_calibration_unit": calibration.unit,
         "primary_calibration_units": calibration.unit_count,
-        "decoder_relaxation_gap": _decoder_relaxation_gap(models[0], data),
+        "decoder_relaxation_gap": (
+            _decoder_relaxation_gap(models[0], data)
+            if config.model.factorized_latent
+            else {
+                "status": "not_applicable",
+                "reason": (
+                    "chemical-only encoding is undefined when "
+                    "model.factorized_latent=false"
+                ),
+            }
+        ),
         "primary_point_estimator": (
-            "tail_aware_gate_between_q50_and_upper_quantile"
+            (
+                "tail_aware_gate_between_q50_and_upper_quantile"
+                if config.model.primary_point_estimator == "quantile_gate"
+                else "direct_conditional_mean"
+            )
             if config.model.primary_uncertainty_mode == "cqr"
             else "conditional_mean"
         ),

@@ -324,7 +324,7 @@ class HeteroscedasticVIBANN(keras.Model):
             total_loss = base_loss + tf.cast(
                 getattr(self, "_quantile_loss_weight", 1.0), mean.dtype
             ) * quantile_loss
-        else:
+        elif mode == "gaussian_nll":
             log_variance = tf.clip_by_value(y_pred[f"{primary}_log_variance"], -12.0, 12.0)
             squared_error = tf.square(target - mean)
             mse = squared_error
@@ -340,6 +340,8 @@ class HeteroscedasticVIBANN(keras.Model):
                 gaussian_nll = tf.reduce_mean(gaussian_nll)
             primary_weight = tf.cast(getattr(self, "_primary_loss_weight", 1.0), mean.dtype)
             total_loss = base_loss + primary_weight * (gaussian_nll - mse)
+        else:
+            total_loss = base_loss
         for task in getattr(self, "_continuous_aleatoric_tasks", ()):
             if task == primary:
                 continue
@@ -1204,28 +1206,37 @@ def build_vibann(
         quantile_outputs = quantile_result[:-1]
         for quantile, output in zip(config.primary_quantiles, quantile_outputs):
             auxiliary_outputs[f"{primary_task}_q{int(round(100 * quantile)):02d}"] = output
-        median_index = next(
-            index for index, value in enumerate(config.primary_quantiles) if abs(value - 0.50) < 1.0e-8
-        )
-        upper_index = next(
-            index for index, value in enumerate(config.primary_quantiles)
-            if abs(value - config.primary_point_upper_quantile) < 1.0e-8
-        )
-        primary_prediction = PrimaryPointWithinBand(
-            median_index, upper_index, name=f"{primary_task}_primary_point"
-        )((
-            primary_hidden,
-            quantile_outputs[median_index],
-            quantile_outputs[upper_index],
-        ))
+        if config.primary_point_estimator == "direct_mean":
+            primary_prediction = PositivePhysicalHead(
+                task_means[primary_task],
+                task_scales[primary_task],
+                name=f"{primary_task}_primary_point",
+            )(primary_hidden)
+        else:
+            median_index = next(
+                index for index, value in enumerate(config.primary_quantiles)
+                if abs(value - 0.50) < 1.0e-8
+            )
+            upper_index = next(
+                index for index, value in enumerate(config.primary_quantiles)
+                if abs(value - config.primary_point_upper_quantile) < 1.0e-8
+            )
+            primary_prediction = PrimaryPointWithinBand(
+                median_index, upper_index, name=f"{primary_task}_primary_point"
+            )((
+                primary_hidden,
+                quantile_outputs[median_index],
+                quantile_outputs[upper_index],
+            ))
     else:
         primary_prediction = PositivePhysicalHead(
             task_means[primary_task], task_scales[primary_task], name=f"{primary_task}_primary_point"
         )(primary_hidden)
-        auxiliary_outputs[f"{primary_task}_log_variance"] = keras.layers.Dense(
-            1, bias_initializer=keras.initializers.Constant(-1.0),
-            name=f"{primary_task}_log_variance",
-        )(primary_hidden)
+        if config.primary_uncertainty_mode == "gaussian_nll":
+            auxiliary_outputs[f"{primary_task}_log_variance"] = keras.layers.Dense(
+                1, bias_initializer=keras.initializers.Constant(-1.0),
+                name=f"{primary_task}_log_variance",
+            )(primary_hidden)
 
     if primary_task == "YS":
         yield_strength = keras.layers.Identity(name="YS")(primary_prediction)

@@ -17,7 +17,7 @@ import re
 import numpy as np
 import pandas as pd
 from sklearn.cluster import KMeans
-from sklearn.model_selection import GroupShuffleSplit
+from sklearn.model_selection import GroupShuffleSplit, StratifiedShuffleSplit
 from sklearn.preprocessing import StandardScaler
 
 from .config import CONTINUOUS_TASKS, DataConfig
@@ -927,6 +927,18 @@ def _balanced_group_holdout(
     return best[1], best[2]
 
 
+def _stratified_row_holdout(
+    indices: np.ndarray,
+    labels: np.ndarray,
+    fraction: float,
+    seed: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Bajpai-style row split stratified by composition K-means labels."""
+    splitter = StratifiedShuffleSplit(n_splits=1, test_size=fraction, random_state=seed)
+    left_rel, right_rel = next(splitter.split(indices, labels[indices]))
+    return indices[left_rel], indices[right_rel]
+
+
 def _family_keys(composition: np.ndarray, columns: Iterable[str]) -> list[tuple[str, ...]]:
     names = np.asarray(tuple(columns), dtype=object)
     return [tuple(names[row > 1.0e-12].tolist()) for row in composition]
@@ -941,7 +953,7 @@ def _protocol_test_mask(
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """Return a group-closed OOD test mask and the exact protocol-target mask."""
     protocol = config.split_protocol
-    if protocol == "composition_source":
+    if protocol in {"composition_source", "composition_group", "bajpai_kmeans_stratified"}:
         return None
     row_mask = np.zeros(len(frame), dtype=bool)
     if protocol == "leave_family_out":
@@ -1082,7 +1094,14 @@ def prepare_data(frame: pd.DataFrame, config: DataConfig = DataConfig()) -> Prep
         composition, element_descriptors, element_edge_features, max_tokens
     )
     load_observed = pd.to_numeric(frame[config.load_column], errors="coerce").to_numpy(dtype=np.float32)
-    groups = leakage_groups(composition, frame, config)
+    if config.split_protocol == "composition_group":
+        groups = composition_groups(composition, config.composition_round_decimals)
+    elif config.split_protocol == "bajpai_kmeans_stratified":
+        # This diagnostic intentionally makes rows, rather than connected
+        # composition/source groups, the exchangeable units.
+        groups = np.arange(len(frame), dtype=np.int64)
+    else:
+        groups = leakage_groups(composition, frame, config)
 
     unique_groups = np.unique(groups).size
     if unique_groups < 8:
@@ -1095,7 +1114,11 @@ def prepare_data(frame: pd.DataFrame, config: DataConfig = DataConfig()) -> Prep
 
     protocol_selection = _protocol_test_mask(composition, columns, frame, groups, config)
     protocol_target = np.ones(len(frame), dtype=bool)
-    if protocol_selection is None:
+    if config.split_protocol == "bajpai_kmeans_stratified":
+        development, test = _stratified_row_holdout(
+            all_indices, cluster, config.test_fraction, config.seed
+        )
+    elif protocol_selection is None:
         development, test = _balanced_group_holdout(
             all_indices,
             groups,
@@ -1112,22 +1135,30 @@ def prepare_data(frame: pd.DataFrame, config: DataConfig = DataConfig()) -> Prep
             raise ValueError(
                 "OOD holdout leaves too few development groups for train/validation/calibration."
             )
-    fit_pool, calibration = _balanced_group_holdout(
-        development,
-        groups,
-        balance_labels,
-        config.calibration_fraction,
-        config.seed + 10_000,
-        config.split_candidates,
-    )
-    train, validation = _balanced_group_holdout(
-        fit_pool,
-        groups,
-        balance_labels,
-        config.validation_fraction,
-        config.seed + 20_000,
-        config.split_candidates,
-    )
+    if config.split_protocol == "bajpai_kmeans_stratified":
+        fit_pool, calibration = _stratified_row_holdout(
+            development, cluster, config.calibration_fraction, config.seed + 10_000
+        )
+        train, validation = _stratified_row_holdout(
+            fit_pool, cluster, config.validation_fraction, config.seed + 20_000
+        )
+    else:
+        fit_pool, calibration = _balanced_group_holdout(
+            development,
+            groups,
+            balance_labels,
+            config.calibration_fraction,
+            config.seed + 10_000,
+            config.split_candidates,
+        )
+        train, validation = _balanced_group_holdout(
+            fit_pool,
+            groups,
+            balance_labels,
+            config.validation_fraction,
+            config.seed + 20_000,
+            config.split_candidates,
+        )
 
     partitions = [train, validation, calibration, test]
     for i, first in enumerate(partitions):

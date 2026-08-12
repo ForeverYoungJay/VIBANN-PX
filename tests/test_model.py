@@ -6,6 +6,7 @@ from VIBANN.config import ModelConfig
 from VIBANN.model import (
     FractionFeatureEncoder,
     PhysicalEdgeMultiHeadAttention,
+    PositivePhysicalHead,
     PositiveQuantileHead,
     SparseSimplexDecoder,
     UltimateStrengthAboveYieldHead,
@@ -354,6 +355,23 @@ def test_static_primary_prediction_ignores_the_legacy_load_input():
     inputs["load_raw"][:, 0] = [0.5, 2.0]
     prediction = model(inputs, training=False)[PRIMARY].numpy()
     assert np.allclose(prediction[0], prediction[1], atol=1.0e-6)
+
+
+def test_direct_mean_primary_estimator_keeps_cqr_heads():
+    model = _build(_config(dropout_rate=0.0, primary_point_estimator="direct_mean"))
+    assert isinstance(model.get_layer("YS_primary_point"), PositivePhysicalHead)
+    outputs = model(_inputs(batch=2), training=False)
+    assert "YS" in outputs
+    assert "YS_q50" in outputs
+    assert "YS_q95" in outputs
+
+
+def test_point_mse_primary_has_no_uncertainty_heads():
+    model = _build(_config(dropout_rate=0.0, primary_uncertainty_mode="point_mse"))
+    outputs = model(_inputs(batch=2), training=False)
+    assert "YS" in outputs
+    assert not any(name.startswith("YS_q") for name in outputs)
+    assert "YS_log_variance" not in outputs
 
 
 def test_quantile_loss_averages_instead_of_scaling_with_head_count():

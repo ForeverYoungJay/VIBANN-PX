@@ -20,6 +20,7 @@ def test_config_round_trip(tmp_path):
     assert actual.model.fraction_representation == "f3"
     assert actual.model.fraction_feature_dim == 32
     assert actual.model.token_fusion == "gated_sum"
+    assert actual.model.primary_point_estimator == "quantile_gate"
     assert actual.model.global_hidden_dim == 16
     assert actual.model.categorical_embedding_dim == 4
     assert actual.data.use_composition_edge_terms
@@ -112,6 +113,16 @@ def test_token_fusion_validation():
         invalid.validate()
 
 
+def test_beta_controller_config_validation():
+    config = ExperimentConfig()
+    with pytest.raises(ValueError, match="adjustment_factor"):
+        replace(config, model=replace(config.model, beta_adjustment_factor=1.0)).validate()
+    with pytest.raises(ValueError, match="beta limits"):
+        replace(config, model=replace(config.model, beta_minimum=1.0, beta_maximum=0.5)).validate()
+    with pytest.raises(ValueError, match="initial beta"):
+        replace(config, model=replace(config.model, beta_maximum=1.0e-4)).validate()
+
+
 def test_process_feature_validation_checks_transforms_and_indicator_dependencies():
     config = ExperimentConfig()
     invalid_transform = replace(
@@ -147,3 +158,13 @@ def test_ood_protocols_require_their_holdout_parameters(protocol, message):
     invalid = replace(config, data=replace(config.data, split_protocol=protocol))
     with pytest.raises(ValueError, match=message):
         invalid.validate()
+
+
+def test_point_mse_and_diagnostic_split_protocols_are_valid():
+    config = ExperimentConfig()
+    replace(
+        config,
+        data=replace(config.data, split_protocol="bajpai_kmeans_stratified"),
+        model=replace(config.model, primary_uncertainty_mode="point_mse"),
+    ).validate()
+    replace(config, data=replace(config.data, split_protocol="composition_group")).validate()

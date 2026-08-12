@@ -67,6 +67,12 @@
         "use_vib": false
       }
     },
+    "stabilized_vib": {
+      "model": {
+        "beta_adjustment_factor": 1.02,
+        "beta_maximum": 0.5
+      }
+    },
     "single_latent": {
       "model": {
         "factorized_latent": false

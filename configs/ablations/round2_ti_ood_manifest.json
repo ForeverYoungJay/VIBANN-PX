@@ -1,0 +1,41 @@
+{
+  "base_config": "configs/new_hea_dataset.json",
+  "base_override": {
+    "data": {
+      "split_protocol": "leave_base_element_out",
+      "holdout_base_element": "Ti"
+    },
+    "training": {
+      "alloy_descriptor_loss_weight": 0.0
+    }
+  },
+  "experiments": {
+    "full_model": {},
+    "no_physical_edge_bias": {
+      "model": {
+        "use_physical_edge_bias": false
+      }
+    },
+    "physics27_descriptors": {
+      "data": {
+        "descriptor_exclude_columns": [
+          "atomic_number",
+          "atomic_weight",
+          "period",
+          "group",
+          "pettifor_number"
+        ]
+      }
+    },
+    "static_physical_edges": {
+      "data": {
+        "use_composition_edge_terms": false
+      }
+    },
+    "no_melting_point_edge": {
+      "data": {
+        "include_melting_point_edge": false
+      }
+    }
+  }
+}

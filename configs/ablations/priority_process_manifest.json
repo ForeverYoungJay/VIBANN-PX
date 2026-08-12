@@ -1,0 +1,26 @@
+{
+  "base_config": "configs/new_hea_dataset.json",
+  "base_override": {
+    "model": {
+      "beta_adjustment_factor": 1.02,
+      "beta_maximum": 0.5
+    }
+  },
+  "experiments": {
+    "no_process_context": {
+      "model": {
+        "use_process_context": false
+      }
+    },
+    "numeric_process_only": {
+      "data": {
+        "process_categorical_columns": []
+      }
+    },
+    "raw_process_route_categories": {
+      "data": {
+        "canonicalize_process_route": false
+      }
+    }
+  }
+}

@@ -186,6 +186,7 @@
     "global_hidden_dim": 16,
     "categorical_embedding_dim": 4,
     "primary_uncertainty_mode": "cqr",
+    "primary_point_estimator": "quantile_gate",
     "primary_quantiles": [
       0.05,
       0.1,
